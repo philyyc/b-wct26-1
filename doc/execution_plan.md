@@ -1,0 +1,257 @@
+# B-WCT26-1 Execution Plan
+
+**Project:** Energy-efficient RISC-V ISA Extension for Trigonometric Functions
+**Status:** Baseline, reviewed 2026-12-13
+**Last updated:** 2026-12-13
+
+The plan is organised into phases with **exit criteria** and **decision gates (G#)**. It has no fixed dates. Work is done by one person with AI assistance, so each task is sized to finish and verify in one or a few sessions. Later phases can overlap earlier ones where the dependency graph below allows it.
+
+**Guiding principles**
+
+- **Start from scratch.** No RTL, tests or data from the earlier MEng project ([summary](meng_project_summary.md)) are reused. Its findings are used as evidence, and the design is re-derived from first principles, so the alternatives that would have done better can be found and justified.
+- **Design and software first, hardware last.** All RTL, verification and software is finished and characterised in simulation before any FPGA board or measurement equipment is chosen or bought.
+
+---
+
+## 1. Decisions
+
+| # | Topic | Decision |
+|---|---|---|
+| D1 | Base core | Custom core written from scratch |
+| D2 | HDL | SystemVerilog |
+| D3 | Core ISA | RV32IM + Zicsr + Zfinx, M-mode only |
+| D4 | Microarchitecture | Classic 5-stage in-order (IF/ID/EX/MEM/WB) with forwarding, and an interlock on coprocessor results |
+| D5 | FPU | Custom, written from scratch (Zfinx) |
+| D6 | Trig unit attachment | Tightly-coupled coprocessor on custom-0, using a valid/ready handshake |
+| D7 | Number format | IEEE-754 binary32 at the ISA level. The internal fixed-point width comes from the error analysis |
+| D8 | Functions | sin, cos, tan, atan, atan2, asin, acos (no hyperbolic or sqrt for now) |
+| D9 | Engines | **Equal candidates** behind `TRIG_IMPL`, sharing the FP32 front and back end. The winner is decided by measured energy per op |
+| D9a | CORDIC engine | Iterative, using only the iterations FP32 needs (about 28, not 40). `CORDIC_ITERS_PER_CYCLE` ∈ {1, 2, 4} trades latency against area |
+| D9b | Polynomial engine | **Batched Estrin** only. A segment's coefficients are packed into **one wide ROM word**, so the ports do not scale with degree. Segmented minimax coefficients. `POLY_NUM_MULT` sets how many multipliers are shared |
+| D10 | Accuracy | ≤ 1 ulp across the full FP32 range, IEEE-754 special values handled |
+| D11 | Range reduction | Payne-Hanek, correct over the full FP32 range, with a fast path for small arguments |
+| D12 | Encoding | custom-0, R-type. `funct7` selects the op, `funct3` = `rm` (the F-extension convention), and unary ops use `rs2 = x0`. See the README |
+| D13 | Verification | Verilator + cocotb, RISCOF (Sail/Spike), SymbiYosys |
+| D14 | Software | Stock GCC with a `.insn`-based intrinsics header. C programs, not hand-written hex |
+| D15 | SoC | BRAM, UART, timer, M-mode traps and interrupts |
+| D16 | Energy metrics | Reported separately: **(1) coprocessor-isolated dynamic energy per op**, **(2) system-level energy per op** for C benchmarks |
+| D17 | Clocking for comparisons | Every result at a **common clock** and with each design at **its own Fmax** |
+| D18 | Baseline | Software `libm` (`sinf`, `atan2f`, …) on the same core, using the Zfinx FPU |
+| D19 | FPGA / equipment | No board, equipment or budget yet. The board and measurement kit are chosen at **G5**, once Phases 0–5 are complete. Measuring core-rail (VCCINT) power is a hard requirement |
+| D20 | Demo | UART benchmark console, plus logic-analyzer (e.g. ILA) readout of results |
+
+### Assumptions (confirmed)
+
+- **A1.** Zicsr is in scope. It is required for traps and interrupts and for `fcsr` (Zfinx). The `mcycle`/`minstret` counters are included because the benchmarks need them.
+- **A2.** Single-hart, M-mode only, no MMU, no caches. Instructions and data are in on-chip BRAM.
+- **A3.** The core **blocks** in EX while a coprocessor operation runs. A non-blocking variant with a scoreboard is in the backlog.
+- **A4.** The coprocessor has its own datapath and does **not** share the core FPU, so the two engines can be compared fairly.
+- **A5.** The C extension (compressed instructions) is out of scope.
+- **A6.** Results are faithfully rounded (≤ 1 ulp) but **not** guaranteed to be correctly rounded. `rm` is applied to the final rounding of the internal wider result.
+
+---
+
+## 2. Findings from the MEng project and how this plan uses them
+
+| Earlier finding | Plan response | Where |
+|---|---|---|
+| Energy per op tracked latency, because static board power (≈ 1 W) dwarfed the differences between designs (< 0.07 W) | Tune both engines for latency, measure isolated dynamic energy, and report at a common clock and at Fmax | D9a/b, P1.10, P7 |
+| CORDIC latency (47 cycles) set its energy | Choose the iteration count from the FP32 error analysis, and allow several iterations per cycle | P1.5, P4.3 |
+| All polynomial variants shared a 9.5 MHz Fmax, which points to the common range-reduction logic | Range reduction runs over multiple cycles or pipelined. Report the critical path per stage | P4.2, P6.3 |
+| Batched fetch used one memory instance per coefficient (24 BRAM36) | Pack each segment into one wide ROM word in distributed or block ROM | P1.8, P4.7 |
+| Fixed-point truncation and a one-step reciprocal limited `atan2` accuracy | Bit-accurate models with a proved error budget, correct rounding in the datapath, ulp-based tests | P1.3–P1.9 |
+| Accuracy was defined as an absolute tolerance over the fixed-point input range | ulp metric, all special values, full FP32 range, exhaustive sweeps of the models | P1.9, P4.5 |
+| Board-level power (±0.12 W) could not resolve differences between designs (< 0.07 W) | Power estimation driven by simulation activity, differential measurement, core-rail current measurement | P7, G5 |
+| Programs were scheduled by hand around coprocessor results | The core's hazard unit interlocks on coprocessor results. Programs are written in C | P2.6 |
+| Open-source synthesis front ends support only part of SystemVerilog | Check that the chosen tools accept the RTL in Phase 0, and keep to a SystemVerilog subset that Verilator, Yosys (with the slang or sv2v front end) and Vivado all accept | P0.3, P0.5 |
+
+---
+
+## 3. Phase overview
+
+```
+P0 Infrastructure ──► P1 Spec, models & energy model ──┬──► P2 Core (RV32IM+Zicsr) ──► P3 FPU (Zfinx) ──┐
+                                                       │                                                ├──► P5 SoC + software ──► P6 FPGA ──► P7 Evaluation ──► P8 Write-up & demo
+                                                       └──► P4 Trig coprocessor (both engines) ─────────┘
+```
+
+P2/P3 and P4 can proceed in parallel once the coprocessor interface is frozen (G2). The coprocessor is verified standalone before it is integrated.
+
+---
+
+## 4. Phases
+
+### Phase 0: Project infrastructure
+
+| ID | Task | Output |
+|---|---|---|
+| 0.1 | Install the toolchain and write `doc/setup.md`: Verilator, cocotb, Yosys + slang/sv2v, SymbiYosys and solvers, RISC-V GCC (rv32 + Zfinx support), Spike, Sail, RISCOF, Python (mpmath, numpy), Sollya | Setup doc, version-pinned list |
+| 0.2 | Top-level `Makefile` with targets `lint`, `sim`, `formal`, `sw`, and `fpga`, plus per-directory makefiles | Build system |
+| 0.3 | SystemVerilog style guide, including the tool-compatible subset, and a lint config (Verilator `-Wall`, Verible optional) | `doc/coding_style.md` |
+| 0.4 | CI (e.g. GitHub Actions) that runs lint and fast unit tests on each push | CI workflow |
+| 0.5 | Hello-world check: an SV module that uses a package, with a cocotb test, a SymbiYosys proof and a Yosys synthesis, run end to end | Working flow |
+
+**Exit criteria:** `make lint sim formal` passes on the hello-world design, locally and in CI.
+
+### Phase 1: Specification, reference models and energy model
+
+| ID | Task | Output |
+|---|---|---|
+| 1.1 | **Xtrig ISA spec:** encodings (D12), semantics, `rm`, `fflags`, special values (±0, ±∞, NaN, subnormals), illegal-instruction cases | `doc/xtrig_isa_spec.md` |
+| 1.2 | **Coprocessor interface spec:** issue channel (op, rs1, rs2, rm, valid/ready), result channel (data, fflags, valid/ready), flush/kill, timing diagrams | `doc/coprocessor_interface.md` |
+| 1.3 | **Golden reference model** in Python using mpmath at high precision, rounded to binary32, plus ulp-error utilities | `coprocessor/model/reference.py` |
+| 1.4 | **Payne-Hanek study:** number of bits of 2/π needed, reduction-result width, a fast-path threshold, and the worst-case inputs to use as test vectors | Design note + vector list |
+| 1.5 | **Bit-accurate CORDIC model:** internal width, iteration count, guard bits, and the small-argument path (sin x ≈ x). Prove ≤ 1 ulp | `coprocessor/model/cordic_model.py` + error report |
+| 1.6 | **asin/acos method:** compare (1−x)(1+x) followed by sqrt with double-iteration arcsine CORDIC, including accuracy near ±1 and whether sqrt is internal | Design note, **G1** |
+| 1.7 | **tan method:** a sin/cos divide (internal divider) vs alternatives, and the accuracy cost | Design note |
+| 1.8 | **Bit-accurate polynomial model:** segmentation, degree, minimax coefficients (Sollya), and the packed ROM layout (word width, depth, distributed vs block ROM). Estrin evaluation for 1–N shared multipliers. Prove ≤ 1 ulp | `coprocessor/model/poly_model.py` + ROM layout note |
+| 1.9 | **Exhaustive model sweeps:** all 2³² inputs for the single-input functions (in C or vectorised for speed), plus large random and edge sets for atan2 | Accuracy report |
+| 1.10 | **Early energy model:** for each engine configuration, estimate latency, operation counts (adds, shifts, multiplies, ROM reads) and a first-order energy per op. This narrows the configurations to build | `doc/energy_model.md` |
+| 1.11 | Freeze the encodings and the interface | **G2** |
+
+**G1:** asin/acos approach. **G2:** spec freeze, after which P2–P4 can run in parallel.
+**Exit criteria:** both bit-accurate models meet ≤ 1 ulp in the sweeps, the specs are reviewed, and the energy model has shortlisted the configurations.
+
+### Phase 2: RV32IM + Zicsr core
+
+| ID | Task | Output |
+|---|---|---|
+| 2.1 | Package and types, decoder, register file, ALU, branch unit | RTL + unit tests |
+| 2.2 | 5-stage pipeline with forwarding, load-use stall and branch flush | RTL |
+| 2.3 | Multiplier and iterative divider, with the stall interface | RTL + tests |
+| 2.4 | Zicsr: `mstatus`, `mtvec`, `mepc`, `mcause`, `mtval`, `mie`/`mip`, `mcycle`/`minstret`, `misa`, `mhartid` | RTL |
+| 2.5 | Traps: illegal instruction, misaligned access, ecall/ebreak, `mret`, timer and external interrupts | RTL |
+| 2.6 | **Coprocessor port:** decode custom-0, issue, hold EX until the result arrives, write back to rd, and interlock dependent instructions. Use a stub coprocessor with programmable latency for testing | RTL |
+| 2.7 | cocotb directed and random tests: per-instruction, hazards, traps, coprocessor back-pressure | `risc_v_core/tb/` |
+| 2.8 | RISCOF against Sail/Spike for RV32I, M and Zicsr | Compliance report |
+| 2.9 | riscv-formal with SymbiYosys (RVFI port), plus pipeline/handshake assertions | `risc_v_core/formal/` |
+
+**Exit criteria:** riscv-arch-test passes for RV32IM and the privileged tests in scope, the riscv-formal checks pass to the chosen depth, and a C "hello world" runs in simulation.
+
+### Phase 3: Zfinx FPU
+
+| ID | Task | Output |
+|---|---|---|
+| 3.1 | FP32 unpack/pack, classify, sign-inject, min/max, compare | RTL + tests |
+| 3.2 | Add/sub, with all rounding modes and flags | RTL |
+| 3.3 | Multiply and FMA (fmadd/fmsub/fnmadd/fnmsub) | RTL |
+| 3.4 | Divide and sqrt (iterative digit recurrence) | RTL |
+| 3.5 | Conversions int↔float (`fcvt.*`) | RTL |
+| 3.6 | `fcsr`/`frm`/`fflags`, Zfinx register-file integration, multi-cycle stalls | RTL |
+| 3.7 | Verification: Berkeley TestFloat vectors through cocotb for every op and rounding mode, then RISCOF Zfinx tests | Reports |
+
+**Exit criteria:** TestFloat passes for all ops and modes, the RISCOF Zfinx suite passes, and the software `libm` baseline (`sinf`, `atan2f`, …) runs correctly.
+
+### Phase 4: Trig coprocessor
+
+| ID | Task | Output |
+|---|---|---|
+| 4.1 | Interface wrapper, FP32 front end (unpack, special-value bypass) and back end (normalise, round per `rm`, flags), shared by both engines | `coprocessor/rtl/common/` |
+| 4.2 | Payne-Hanek range reduction, multi-cycle or pipelined so it is **not** the Fmax limiter, plus the small-argument fast path | RTL + tests against model 1.4 |
+| 4.3 | **CORDIC engine:** rotation and vectoring modes, arctan ROM, gain compensation, `CORDIC_ITERS_PER_CYCLE` | `coprocessor/rtl/cordic/` |
+| 4.4 | tan, asin and acos sequencing (per G1 and 1.7), including the internal divide/sqrt helpers | RTL |
+| 4.5 | cocotb tests: bit-exact against the bit-accurate models, ulp checks against mpmath, all special values, Payne-Hanek worst cases, millions of random vectors, coverage closure | `coprocessor/tb/` |
+| 4.6 | Formal: handshake protocol properties, no deadlock, special-value outputs | `coprocessor/formal/` |
+| 4.7 | **Batched Estrin engine:** packed wide-word coefficient ROM (one read per segment), Estrin tree with `POLY_NUM_MULT`, verified with the same testbench | `coprocessor/rtl/poly/` |
+| 4.8 | Early metrics for every configuration: cycles per op, Yosys/Vivado area, critical path, and a toggle-count energy proxy | Interim report |
+
+**Exit criteria:** both engines match their bit-accurate models bit for bit, meet ≤ 1 ulp on all test sets, and pass the formal properties.
+
+### Phase 5: SoC integration and software
+
+| ID | Task | Output |
+|---|---|---|
+| 5.1 | SoC top: core, coprocessor, instruction/data BRAM, simple bus, UART, timer (`mtime`/`mtimecmp`) | `integration/rtl/` |
+| 5.2 | Software base: crt0, linker script, UART printf, trap handler | `software/lib/` |
+| 5.3 | `xtrig.h` intrinsics using `.insn`, plus a trap-handler fallback that emulates `Xtrig` with `libm` | `software/include/` |
+| 5.4 | Spike extension implementing `Xtrig` with bit-accurate model semantics, for lock-step co-simulation | `verification/spike/` |
+| 5.5 | Full-system Verilator simulation that runs benchmarks and compares against Spike | `integration/tb/` |
+| 5.6 | Benchmarks: per-function microbenchmarks, plus kernels such as a rotation/Park–Clarke transform, FFT twiddle generation and atan2 over an array. Each runs as HW `Xtrig` and as `libm` on the Zfinx FPU | `software/benchmarks/` |
+
+**Exit criteria:** all benchmarks run in full-system simulation, the results match Spike, and the cycle counts are recorded.
+
+### Phase 6: FPGA implementation
+
+| ID | Task | Output |
+|---|---|---|
+| 6.1 | **G5, board and measurement-kit selection**, once Phases 0–5 are complete and using their results. The hard requirement is that core-rail (VCCINT) current can be measured precisely, via on-board monitors or an accessible rail with an external precision meter. Other criteria: Vivado ILA support, the resources the configurations need, and budget | Decision note + purchase list |
+| 6.2 | Board wrapper (clock/PLL, reset sync, UART pins), constraints, scripted (non-GUI) build flow | `fpga_implementation/` |
+| 6.3 | Timing closure. Find Fmax per configuration by scripted sweeps, and analyse the critical path | Reports |
+| 6.4 | Program loading: BRAM init at synthesis first, then an optional UART bootloader | Working flow |
+| 6.5 | On-hardware debug: ILA (or equivalent) on the coprocessor interface, cross-checked against simulation | `fpga_implementation/debug/` |
+| 6.6 | UART benchmark console demo | Demo |
+
+**Exit criteria:** all shortlisted configurations run all benchmarks on the board, with results identical to simulation.
+
+### Phase 7: Evaluation
+
+Every metric is reported at a **common clock** and at **each design's Fmax**.
+
+| ID | Task | Output |
+|---|---|---|
+| 7.1 | Accuracy: final ulp statistics per function and engine | Tables and plots |
+| 7.2 | Performance: latency, throughput, and speed-up over software `libm` | Tables |
+| 7.3 | Area: LUT/FF/DSP/BRAM, split into core, FPU and coprocessor | Tables |
+| 7.4 | **Coprocessor-isolated energy:** (a) vendor power estimation with per-hierarchy breakdown, driven by simulation activity (SAIF) for each benchmark; (b) differential on-board core-rail measurement (a tight loop of the op minus the same loop with the op replaced, over long runs); (c) a cycle × activity proxy | Energy per op tables, with an agreement analysis |
+| 7.5 | **System-level energy:** energy for each C benchmark, HW `Xtrig` vs `libm`, from the core-rail measurement and vendor estimation | Tables |
+| 7.6 | Design-space sweep: `CORDIC_ITERS_PER_CYCLE`, `POLY_NUM_MULT`, segment count and degree, against energy, latency and area | Plots |
+| 7.7 | Comparison with the MEng results, with the caveats about the differences in methodology | Discussion |
+
+### Phase 8: Documentation and demonstration
+
+- Final report in `doc/`: architecture, design decisions, verification evidence, results, and the comparison with the MEng project.
+- An updated README with reproducible build and run instructions.
+- A demo script for the FPGA, and optionally a short video.
+
+---
+
+## 5. Verification strategy summary
+
+| Level | Method | Tools |
+|---|---|---|
+| Algorithm | Exhaustive or extensive sweeps of the bit-accurate models against mpmath | Python / C |
+| Unit RTL | Directed, constrained-random and targeted-random tests, bit-exact against the models, with functional coverage | Verilator + cocotb (+ cocotb-coverage) |
+| FPU | TestFloat vectors | cocotb + SoftFloat/TestFloat |
+| ISA | Architectural compliance | RISCOF + riscv-arch-test, Sail/Spike |
+| Core | Formal ISA conformance and pipeline properties | riscv-formal, SymbiYosys |
+| Coprocessor | Protocol and special-value properties | SymbiYosys |
+| System | Lock-step co-simulation of C programs | Verilator + Spike (with Xtrig extension) |
+| Hardware | Results compared with simulation, probes | UART console, ILA |
+
+The MEng project used Python `math` rather than a full model, to avoid a model and the DUT sharing the same mistake. This plan keeps that idea by checking at **two independent levels**:
+- RTL ≡ bit-accurate model, bit for bit.
+- Model vs mpmath, in ulp.
+
+---
+
+## 6. Risks and mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| A custom FPU from scratch is a large effort | Delays integration | Run P4 in parallel with P3. Prioritise the ops that `libm` and the benchmarks need. TestFloat finds bugs early |
+| ≤ 1 ulp is hard (small arguments, asin/acos near ±1, tan near poles, segment boundaries) | Accuracy target missed | Settle the error budget in the bit-accurate models first (P1). Use special-case paths |
+| Payne-Hanek costs area, energy and latency | Hurts both engines equally | A fast path for small arguments. Report the energy of each path |
+| Exhaustive RTL simulation is slow | Gaps in verification | Exhaustive checks on the models. RTL ≡ model on many targeted and random vectors. Formal equivalence on sub-blocks |
+| GCC/Spike/Sail Zfinx support versions | Toolchain friction | Pin versions in P0 and verify Zfinx support early |
+| No measurement equipment or budget yet | Weak energy evidence, or a late hardware phase | Make simulation-based power estimation the primary evidence, so the conclusions hold without hardware. Core-rail measurement is a hard G5 requirement |
+| Isolated coprocessor energy is small relative to the board | Differences below the noise | Differential, long-duration measurements and per-hierarchy power estimation. Report uncertainty |
+| Scope creep | Never finishes | A fixed backlog, and exit criteria for each phase |
+
+---
+
+## 7. Backlog / stretch goals
+
+- A non-blocking coprocessor with a scoreboard.
+- A `sincos` instruction with two results.
+- Hyperbolic functions and sqrt via hyperbolic CORDIC.
+- Extra baselines: soft-float RV32IM, and a latency-matched dummy coprocessor.
+- An open-PDK ASIC power estimate (OpenROAD + SkyWater/GF180).
+- Binutils mnemonics for `Xtrig`.
+- A visual demo or a real control-loop kernel.
+
+---
+
+## 8. Open items
+
+- **License:** not chosen yet, so all rights are reserved for now. Revisit before inviting outside contributions. Apache-2.0, or Solderpad Hardware License v2.1 for the RTL, are the usual options for open hardware.
+- **G1, G2, G5:** the decision gates above.

@@ -1,0 +1,47 @@
+# Simulation
+obj_dir/
+sim_build/
+*.vcd
+*.fst
+*.saif
+results.xml
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Formal
+*_bmc/
+*_prove/
+*_cover/
+
+# Software build
+*.o
+*.elf
+*.bin
+*.hex
+*.dump
+*.map
+
+# FPGA / Vivado
+*.jou
+*.log
+*.str
+.Xil/
+vivado*.backup.*
+*.runs/
+*.cache/
+*.hw/
+*.ip_user_files/
+*.sim/
+fpga_implementation/build/
+
+# Open FPGA flow
+*.json.tmp
+*.asc
+*.bit
+*.config
+
+# Editors / OS
+.DS_Store
+.vscode/
+*.swp

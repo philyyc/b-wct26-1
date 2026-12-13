@@ -100,10 +100,10 @@ P2/P3 and P4 can proceed in parallel once the coprocessor interface is frozen (G
 | 0.1 | Done, except Sail (deferred; Spike is the reference model until then) | [setup.md](setup.md) |
 | 0.2 | Done: `make lint sim formal synth sw sw-run fpga compat check-env` | [build_system.md](build_system.md), [`Makefile`](../Makefile), [`mk/`](../mk/) |
 | 0.3 | Done: style guide, with the tool-compatible subset tested in `verification/sv_subset/`. Verible not adopted | [coding_style.md](coding_style.md) |
-| 0.4 | Workflow written; first run happens on the next push to GitHub | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
+| 0.4 | Done: the workflow passed on GitHub on its first run (lint, sim, formal, synth, subset report) | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
 | 0.5 | Done: lint, cocotb, SymbiYosys proof and Yosys synthesis pass, with mutation checks | [`verification/hello_world/`](../verification/hello_world/) |
 
-Exit criteria: met locally; the CI half is met once the workflow passes on GitHub.
+Exit criteria: met, locally and in CI. **Phase 0 is complete**, apart from the deferred Sail install.
 
 ### Phase 1: Specification, reference models and energy model
 

@@ -1,6 +1,6 @@
 # B-WCT26-1: Energy-efficient RISC-V ISA Extension for Trigonometric Functions
 
-> **Status:** Phase 0 (infrastructure) in place: toolchain, build system, style guide, CI and a hello-world flow check. See [doc/execution_plan.md](doc/execution_plan.md).
+> **Status:** Phase 0 (infrastructure) complete: toolchain, build system, style guide, CI and a hello-world flow check. Next: Phase 1 (specification and reference models). See [doc/execution_plan.md](doc/execution_plan.md).
 
 ## Overview
 

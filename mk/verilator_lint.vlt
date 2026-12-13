@@ -1,0 +1,15 @@
+`verilator_config
+// Project-wide Verilator lint waivers, passed to every `make lint` run.
+//
+// Policy (doc/coding_style.md, "Lint"):
+//   - Lint runs with -Wall, and every warning fails the build.
+//   - Fix the code rather than waive a warning.
+//   - A waiver that cannot be avoided goes here, scoped to one file (and line
+//     or signal where possible), with a comment that says why.
+//   - Waivers for third-party code go here too, never in its source.
+//
+// Example:
+//   // ROM contents are generated; unused upper address range is intentional.
+//   lint_off -rule UNUSEDSIGNAL -file "*/coprocessor/rtl/poly/coeff_rom.sv" -match "*addr_i*"
+//
+// No waivers yet.

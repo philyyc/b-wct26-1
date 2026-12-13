@@ -1,0 +1,49 @@
+# B-WCT26-1 top-level build. Run `make help` for the targets.
+# How it works and how to add a block: doc/build_system.md.
+
+include mk/config.mk
+
+# HDL blocks, in the order they are checked. Each has a Makefile built on mk/hdl.mk.
+HDL_DIRS := verification/hello_world risc_v_core coprocessor integration
+
+MAKEFLAGS += --no-print-directory
+
+.PHONY: help all lint sim formal synth sw sw-run fpga compat check-env clean
+
+help:
+	@echo "B-WCT26-1 build targets"
+	@echo ""
+	@echo "  make lint       Verilator -Wall lint of every HDL block"
+	@echo "  make sim        cocotb tests on Verilator (WAVES=1 records a VCD)"
+	@echo "  make formal     SymbiYosys proofs and cover checks"
+	@echo "  make synth      Yosys synthesis check (generic cells) via yosys-slang"
+	@echo "  make all        lint, sim, formal and synth: the checks CI runs"
+	@echo "  make sw         build the bare-metal programs in software/tests"
+	@echo "  make sw-run     build them and run each on Spike"
+	@echo "  make fpga       FPGA build (no board until Gate G5)"
+	@echo "  make compat     SystemVerilog subset suite across Verilator, slang and sv2v"
+	@echo "  make check-env  list the tools found on PATH and their versions"
+	@echo "  make clean      remove every build/ folder"
+	@echo ""
+	@echo "HDL blocks: $(HDL_DIRS)"
+	@echo "Run one block only with, e.g.: make -C verification/hello_world sim"
+
+all: lint sim formal synth
+
+lint sim formal synth:
+	@for d in $(HDL_DIRS); do $(MAKE) -C $$d $@ || exit 1; done
+
+sw sw-run:
+	@$(MAKE) -C software $@
+
+fpga:
+	@$(MAKE) -C fpga_implementation $@
+
+compat:
+	@$(MAKE) -C verification compat
+
+check-env:
+	@mk/check_env.sh
+
+clean:
+	@for d in $(HDL_DIRS) software fpga_implementation verification; do $(MAKE) -C $$d clean || exit 1; done

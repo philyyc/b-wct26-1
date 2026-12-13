@@ -1,3 +1,9 @@
+# Python virtual environment (see doc/setup.md)
+.venv/
+
+# Build output: every Makefile writes to a build/ folder (doc/build_system.md)
+build/
+
 # Simulation
 obj_dir/
 sim_build/
@@ -5,6 +11,7 @@ sim_build/
 *.fst
 *.saif
 results.xml
+*.result.xml
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -14,11 +21,11 @@ __pycache__/
 *_prove/
 *_cover/
 
-# Software build
+# Software build (programs build into software/build/, ignored above).
+# *.hex is not ignored: ROM contents in .hex files are source (e.g. coefficient tables).
 *.o
 *.elf
 *.bin
-*.hex
 *.dump
 *.map
 

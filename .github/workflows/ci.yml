@@ -1,0 +1,112 @@
+# Continuous integration (task P0.4): lint, simulation, formal and synthesis on every push.
+# Runs the same make targets as a local checkout; see doc/build_system.md, "CI".
+# Tool versions are pinned to match doc/setup.md.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OSS_CAD_SUITE_DATE: "2026-12-13"
+  SV2V_VERSION: "v0.0.13"
+  PYTHON_VERSION: "3.12"
+
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail: a failing command anywhere in a pipe fails the step
+
+jobs:
+  hdl:
+    name: lint, sim, formal, synth
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Restore OSS CAD Suite from cache
+        id: cache-oss-cad-suite
+        uses: actions/cache@v6
+        with:
+          path: ~/tools/oss-cad-suite
+          key: oss-cad-suite-linux-x64-${{ env.OSS_CAD_SUITE_DATE }}
+
+      - name: Install OSS CAD Suite
+        if: steps.cache-oss-cad-suite.outputs.cache-hit != 'true'
+        run: |
+          date_compact="${OSS_CAD_SUITE_DATE//-/}"
+          mkdir -p ~/tools
+          curl -fsSL --retry 3 \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_SUITE_DATE}/oss-cad-suite-linux-x64-${date_compact}.tgz" \
+            | tar -xz -C ~/tools
+
+      - name: Install sv2v
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sv2v.zip" \
+            "https://github.com/zachjs/sv2v/releases/download/${SV2V_VERSION}/sv2v-Linux.zip"
+          unzip -q "$RUNNER_TEMP/sv2v.zip" -d "$RUNNER_TEMP/sv2v"
+          mkdir -p ~/tools/bin
+          mv "$RUNNER_TEMP/sv2v/sv2v-Linux/sv2v" ~/tools/bin/
+
+      - name: Put tools on PATH
+        run: |
+          echo "$HOME/tools/oss-cad-suite/bin" >> "$GITHUB_PATH"
+          echo "$HOME/tools/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Create the Python virtual environment
+        # Same layout as a local checkout: the Makefiles put .venv/bin first on PATH.
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt
+
+      - name: Tool versions
+        run: make check-env
+
+      - name: Lint
+        run: make lint
+
+      - name: Simulate
+        run: make sim
+
+      - name: Formal
+        run: make formal
+
+      - name: Synthesize
+        run: make synth
+
+      - name: SystemVerilog subset report
+        run: make compat | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hdl-results
+          path: |
+            **/build/sim/junit.xml
+            **/build/sim/*/results.xml
+            **/build/formal/*/logfile.txt
+            **/build/formal/*/engine_*/trace*.vcd
+            **/build/synth/*_stat.txt
+            verification/sv_subset/build/*.log
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,0 +1,26 @@
+# SymbiYosys job for hello_stage (task P0.5). Run with `make formal`.
+#   prove: k-induction proof of the assertions in hello_stage_formal.sv
+#   cover: shows each cover statement can be reached (guards against vacuous proofs)
+# Keep [files] in step with ../rtl/sources.f.
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 4
+cover: mode cover
+cover: depth 12
+
+[engines]
+smtbmc yices
+
+[script]
+read_slang -D FORMAL hello_pkg.sv hello_stage.sv hello_stage_formal.sv --top hello_stage_formal
+prep -top hello_stage_formal
+
+[files]
+../rtl/hello_pkg.sv
+../rtl/hello_stage.sv
+hello_stage_formal.sv

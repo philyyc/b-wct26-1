@@ -1,6 +1,6 @@
 # B-WCT26-1: Energy-efficient RISC-V ISA Extension for Trigonometric Functions
 
-> **Status:** Planning. See [doc/execution_plan.md](doc/execution_plan.md).
+> **Status:** Phase 0 (infrastructure) in place: toolchain, build system, style guide, CI and a hello-world flow check. See [doc/execution_plan.md](doc/execution_plan.md).
 
 ## Overview
 
@@ -100,7 +100,9 @@ The core stalls in EX while a coprocessor operation runs, and its hazard unit in
 | [software/](software/) | `xtrig.h` intrinsics, crt0/linker script, drivers, benchmarks |
 | [verification/](verification/) | RISCOF, Spike `Xtrig` extension, TestFloat, regression scripts |
 | [fpga_implementation/](fpga_implementation/) | Board wrappers, constraints, build scripts, logic-analyzer debug |
-| [doc/](doc/) | Execution plan, specifications, design notes, results, summary of the earlier MEng project |
+| [doc/](doc/) | Execution plan, setup, build system, coding style, specifications, design notes, results, summary of the earlier MEng project |
+| [mk/](mk/) | Shared make rules, tool configuration and lint waivers |
+| [.github/workflows/](.github/workflows/) | CI: lint, simulation, formal and synthesis on every push |
 
 ## Toolchain
 
@@ -112,11 +114,24 @@ The core stalls in EX while a coprocessor operation runs, and its hazard unit in
 | FPU reference | Berkeley SoftFloat / TestFloat |
 | Formal | SymbiYosys (Yosys), riscv-formal |
 | Software | `riscv32-unknown-elf-gcc` / `riscv64-unknown-elf-gcc` (`-march=rv32im_zicsr_zfinx -mabi=ilp32`) |
+
+Installed versions are pinned in [doc/setup.md](doc/setup.md).
 | FPGA | Chosen once the RTL and software are complete (Gate G5). The board must allow core-rail power measurement. AMD Vivado + ILA is preferred for on-hardware debug |
 
 ## Getting started
 
-_To be written once the Phase 0 infrastructure exists (toolchain install script, `make` targets for lint, sim, formal, and fpga)._
+1. Install the toolchain as described in [doc/setup.md](doc/setup.md), and create the Python environment:
+   ```sh
+   python3.12 -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
+   ```
+2. Check the tools are found, then run the checks CI runs:
+   ```sh
+   make check-env
+   make all          # lint, sim, formal, synth
+   make sw-run       # build the bare-metal programs and run them on Spike
+   ```
+3. Read [doc/build_system.md](doc/build_system.md) for the targets and conventions, and [doc/coding_style.md](doc/coding_style.md) before writing RTL. [verification/hello_world/](verification/hello_world/) is a complete example of a block.
 
 ## Evaluation metrics
 

@@ -156,6 +156,30 @@ def test_small_argument_threshold_demands_correct_rounding():
     assert chk.verdict is Verdict.FAIL
 
 
+def test_atan2_small_ratio_rule_demands_correct_rounding():
+    y, x = 0x3500_0000, fp32.ONE  # y/x = 2**-21, exactly representable
+    t = {Op.ATAN2: 0x3980_0000}
+    # atan2 lies just below 2**-21: RDN must give nextDown(2**-21); 2**-21 itself is E1
+    assert evaluate(Op.ATAN2, y, x, RM.RDN).bits == fp32.next_down(y)
+    assert check(Op.ATAN2, y, x, RM.RDN, y, NX).verdict is Verdict.E1_WRONG_SIDE
+    assert check(Op.ATAN2, y, x, RM.RDN, y, NX, small_arg_thresholds=t).verdict is Verdict.FAIL
+    # outside the rule (x < 0, an inexact quotient, a quotient at T_f) a faithful result stays faithful
+    for yy, xx in ((y, fp32.negate(x)), (y, 0x4040_0000), (0x3980_0000, fp32.ONE)):
+        lo, hi = fp32.bracket(true_value(Op.ATAN2, yy, xx))
+        other = hi if evaluate(Op.ATAN2, yy, xx, RM.RNE).bits == lo else lo
+        assert check(Op.ATAN2, yy, xx, RM.RNE, other, NX, small_arg_thresholds=t).verdict is Verdict.FAITHFUL
+
+
+def test_exact_quotient():
+    assert fp32.exact_quotient(0x3F80_0000, 0x4000_0000) == 0x3F00_0000          # 1/2
+    assert fp32.exact_quotient(0x3F80_0000, 0x4040_0000) is None                 # 1/3
+    assert fp32.exact_quotient(0x0000_0001, 0x4000_0000) is None                 # 2**-150: below the quantum
+    assert fp32.exact_quotient(0x0000_0002, 0xC000_0000) == 0x8000_0001          # -2**-149
+    assert fp32.exact_quotient(0x7F7F_FFFF, 0x0000_0001) is None                 # overflows
+    assert fp32.exact_quotient(0x4040_0000, 0x3FC0_0000) == 0x4000_0000          # 3 / 1.5
+    assert fp32.exact_quotient(0, 0x3F80_0000) is None
+
+
 def test_summary():
     s = Summary()
     rng = random.Random(SEED)

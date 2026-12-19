@@ -13,7 +13,7 @@ MAKEFLAGS += --no-print-directory
 help:
 	@echo "B-WCT26-1 build targets"
 	@echo ""
-	@echo "  make model      tests of the Python models (golden reference, checker)"
+	@echo "  make model      model tests: golden reference, checker, C bit-accurate model"
 	@echo "  make lint       Verilator -Wall lint of every HDL block"
 	@echo "  make sim        cocotb tests on Verilator (WAVES=1 records a VCD)"
 	@echo "  make formal     SymbiYosys proofs and cover checks"
@@ -31,9 +31,13 @@ help:
 
 all: model lint sim formal synth
 
-# Python model tests: plain pytest, no simulator (coprocessor/model/README.md).
+# Model tests: builds the C bit-accurate model's library, then plain pytest, no
+# simulator (coprocessor/model/README.md). The exhaustive sweeps are separate
+# (coprocessor/model/c/run_sweeps.sh): they take hours.
 MODEL_TESTS := coprocessor/model/tests
 model:
+	@echo "[model] C model library"
+	@$(MAKE) --no-print-directory -C coprocessor/model/c lib
 	@echo "[model] pytest $(MODEL_TESTS)"
 	@mkdir -p coprocessor/build/model
 	$(PYTHON) -m pytest $(PYTEST_FLAGS) --junitxml=coprocessor/build/model/junit.xml $(MODEL_TESTS)

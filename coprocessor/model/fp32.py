@@ -15,6 +15,8 @@ Contents:
 
 from __future__ import annotations
 
+from typing import Optional
+
 import enum
 from typing import NamedTuple
 
@@ -307,6 +309,22 @@ def round_parts(sign: int, man: int, exp: int, rm: RoundingMode) -> Rounded:
 
 
 # ---- ulp --------------------------------------------------------------------------
+
+
+def exact_quotient(y: int, x: int) -> Optional[int]:
+    """The binary32 value y/x if the quotient of two finite non-zero operands is exactly
+    representable (normal or subnormal), else None. Used by the atan2 small-ratio
+    rule of ISA spec §4.6."""
+    if not (is_finite(y) and is_finite(x)) or is_zero(y) or is_zero(x):
+        return None
+    sy, my, ey = _split(to_mpf(y))
+    sx, mx, ex = _split(to_mpf(x))
+    tz = (mx & -mx).bit_length() - 1
+    odd = mx >> tz
+    if my % odd:
+        return None  # not a dyadic rational
+    r = round_parts(sy ^ sx, my // odd, ey - ex - tz, RoundingMode.RTZ)
+    return None if r.flags else r.bits
 
 
 def ulp_exp(value: mpmath.mpf) -> int:

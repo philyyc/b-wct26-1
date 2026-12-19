@@ -1,6 +1,6 @@
 # Xtrig ISA Extension Specification
 
-**Version:** 0.92 (draft for review; frozen at Gate G2)
+**Version:** 0.93 (draft for review; frozen at Gate G2)
 **Task:** P1.1 of the [execution plan](execution_plan.md)
 **Related:** [architecture_spec.md](architecture_spec.md) (how the core and coprocessor implement it), [coprocessor_interface.md](coprocessor_interface.md) (P1.2)
 
@@ -146,7 +146,7 @@ Results are **correctly rounded** in every mode in these cases:
 
 1. **Exact results** (§4.4), for example `sin(±0) = ±0` and `cos(±0) = 1`.
 2. **Constant results** of special cases: ±π, ±π/2, ±π/4, ±3π/4 (§4.5). Each is the correctly rounded value of the constant under `r_mode`.
-3. **Small-argument results**, where `|x|` is below a per-function threshold `T_f` (§4.6). The result there is `x` or a neighbour of `x`.
+3. **Small-argument results**, where `|x|` is below the threshold `T_f` (§4.6). The result there is `x` or a neighbour of `x` (`sin`, `tan`, `atan`, `asin`), or 1 or its lower neighbour (`cos`). The same holds for `atan2` when `x > 0` and `y/x` is a binary32 value below `T_f` (small-ratio rule, §4.6).
 
 #### 4.2.3 Known exceptions in the directed modes
 
@@ -165,18 +165,18 @@ RTZ behaves as RDN on positive results and as RUP on negative ones. E2 is the on
 
 **Why not remove E1 and E2.** That would need either correct rounding, or a one-sided bound (knowing which side of `v` the value `z` lies on), for every function. Both cost much more internal precision and logic than the directed modes are worth for this project. Standard C `libm` implementations do not guarantee correct directed rounding of trigonometric functions either.
 
-#### 4.2.4 Cases whose bound is still to be proven
+#### 4.2.4 Hard regions and how they are bounded
 
-For the following, the Phase 1 analysis has not yet shown that `|z − v| ≤ ε · ulp(v)` holds. If it does not, the case is added to §4.2.3 as an exception (E3, …) with its measured bound, or the case is changed to meet it. It is never left undocumented.
+The draft listed six regions where the bound `|z − v| ≤ ε · ulp(v)` was not yet shown. Phase 1 settled all six **without adding an exception**: each is covered by the error analysis of the engines and by the exhaustive sweeps (§6).
 
-| # | Region | Why it is hard | Settled by |
+| # | Region | Why it is hard | Resolution |
 |---|---|---|---|
-| R1 | `sin`, `cos`, `tan` of large arguments whose reduced argument is close to a multiple of π/2 | Cancellation in range reduction. Relative accuracy needs enough bits of 2/π beyond the worst case | P1.4 (worst-case inputs, number of 2/π bits) |
-| R2 | `tan` near odd multiples of π/2 | `cos` is small, so its relative error is amplified by the division | P1.7 |
-| R3 | `asin`, `acos` near ±1 | `1 − x²` cancels. Handled by √((1−x)(1+x)), method chosen at G1 | P1.6, G1 |
-| R4 | `atan2` with very different exponents, or a tiny or subnormal result | The quotient y/x and the reconstruction near ±π and ±π/2 | P1.5, P1.8 |
-| R5 | Polynomial segment boundaries | The approximation error is largest at segment ends | P1.8 |
-| R6 | Arguments just above `T_f` | Where the small-argument path ends and the engine takes over | P1.5 |
+| R1 | `sin`, `cos`, `tan` of large arguments whose reduced argument is close to a multiple of π/2 | Cancellation in range reduction | Over all binary32 inputs the reduced argument is at least 2⁻³⁰ quarter turns (worst case `0x6F79BE45`). 96 bits of 2/π per product give it a relative error ≤ 2⁻⁴⁰. [range_reduction.md](range_reduction.md) |
+| R2 | `tan` near odd multiples of π/2 | `cos` is small | In odd quadrants `tan` is computed as `−cos/sin` of the reduced argument, and `sin` of a small argument keeps full relative precision, so nothing is amplified. [tan_method.md](tan_method.md) |
+| R3 | `asin`, `acos` near ±1 | `1 − x²` cancels | `√((1−\|x\|)(1+\|x\|))`, whose factors are exact (gate G1). [asin_acos_method.md](asin_acos_method.md) |
+| R4 | `atan2` with very different exponents, or a tiny or subnormal result | The quotient and the reconstruction near ±π and ±π/2 | The engines work on normalised mantissas with the exponent difference handled separately (exponent-scaled CORDIC, or the divider followed by the polynomial's relative-precision segment 0), so a tiny ratio keeps its relative precision. Reconstruction adds a small term to a large constant held to 2⁻⁶². [cordic_model.md](cordic_model.md) |
+| R5 | Polynomial segment boundaries | Approximation error is largest at segment ends | Sollya measures each segment's approximation error over the whole segment, ends included (a numerical infinity norm, `dirtyinfnorm`), and the exhaustive sweeps then check every input on both sides of every boundary. [poly_model.md](poly_model.md) |
+| R6 | Arguments just above `T_f` | Where the small-argument path ends | Both engines keep the same relative precision for small arguments as for large ones, so the error does not change at `T_f` |
 
 **Evidence differs by function.** The single-argument functions are swept exhaustively over all 2³² inputs and every rounding mode (P1.9), so their bound and E1/E2 rate are measured completely. `atan2` has 2⁶⁴ input pairs. Its bound rests on the error analysis plus large random and edge-case sets, so its §6 entry is a proof plus sampled evidence, not an exhaustive check.
 
@@ -267,11 +267,11 @@ Only the following can produce tiny results:
 | Operation | When | Result |
 |---|---|---|
 | `sin`, `tan`, `atan`, `asin` | `\|x\|` tiny | `x`, or the neighbour of `x` towards zero (`sin`, `atan`) or away from zero (`tan`, `asin`), as `r_mode` requires. Correctly rounded |
-| `atan2` | `\|y/x\|` tiny, x > 0 | approximately `y/x`, rounded as in §4.2 |
+| `atan2` | `\|y/x\|` tiny, x > 0 | approximately `y/x`, rounded as in §4.2; correctly rounded when `y/x` is exactly representable (small-ratio rule below) |
 
-`cos`, `acos`, and `atan2` with x < 0 have results bounded away from zero, so they never underflow. For `cos` the smallest magnitude at a binary32 argument is about the minimum distance d from §4.7, many binades above 2⁻¹²⁶. The P1.9 sweeps confirm it.
+`cos`, `acos`, and `atan2` with x < 0 have results bounded away from zero, so they never underflow. For `cos` the smallest magnitude at a binary32 argument is about the minimum distance d from §4.7 (≈ 2⁻²⁹·²), far above 2⁻¹²⁶. The P1.9 sweeps confirm it.
 
-**Small-argument rule.** For `|x|` below a per-function threshold `T_f` (set in P1.5 so that the next term of the Taylor series is below half an ulp), these functions return `x` rounded in the direction of the first neglected term:
+**Small-argument rule.** For `|x|` < `T_f` = 2⁻¹² (`0x39800000`, the same for every function), the first neglected term of the Taylor series is below half an ulp (its relative size is at most `x²/3` < 2⁻²⁵) and its sign is known. These functions return `x` rounded in the direction of that term:
 
 | Function | Sign of `f(x) − x` for `x > 0` | RNE / RMM | RTZ | RDN | RUP |
 |---|---|---|---|---|---|
@@ -280,13 +280,19 @@ Only the following can produce tiny results:
 
 For `x < 0` the table applies to `|x|` with RDN and RUP exchanged. NX is always set, and UF is set when the result is tiny.
 
+`cos` follows the same rule around 1: for `0 < |x|` < `T_f`, `cos x` lies in (1 − 2⁻²⁵, 1), so the result is 1 in RNE, RMM and RUP, and `nextDown(1)` = 1 − 2⁻²⁴ in RTZ and RDN, with NX set. (`cos(±0)` = 1 is exact, §4.4.)
+
+**Small-ratio rule for `atan2`.** If `x > 0`, both operands are finite and non-zero, and the quotient `q = y/x` is exactly a binary32 value (normal or subnormal) with `|q|` < `T_f`, then `atan2(y, x)` returns `q` rounded as `atan` would round it under the table above: `atan2 = q − q³/3 + …` lies just below `|q|` in magnitude. The result is correctly rounded in every mode, NX is set, and UF is set when the result is tiny. Without the rule such results would sit within a tiny distance of a binary32 value, and the directed modes would hit E1 or E2 on common inputs such as `atan2(2⁻²⁰, 1)`. When `q` is not exactly representable, `atan2` is computed as usual (§4.2). An implementation detects the case from a zero remainder of the `y/x` division.
+
+`T_f` is set in P1.5 ([cordic_model.md](cordic_model.md) §5).
+
 ### 4.7 Flag summary
 
 | Flag | Set by `Xtrig` when |
 |---|---|
 | NV (invalid) | Any operand is a signalling NaN. `sin`, `cos` or `tan` of ±∞. `asin` or `acos` of `\|x\|` > 1 (including ±∞) |
 | DZ (divide by zero) | Never |
-| OF (overflow) | Never. \|sin\|, \|cos\| ≤ 1 and the inverse functions are bounded by π. \|tan(x)\| ≈ 1/d, where d is the distance from x to the nearest odd multiple of π/2. Over all binary32 arguments d is of order 2⁻³⁰ or more, so \|tan\| stays many binades below the overflow threshold 2¹²⁸. P1.4 gives the exact minimum of d, and the P1.9 sweep confirms the maximum \|tan\| |
+| OF (overflow) | Never. \|sin\|, \|cos\| ≤ 1 and the inverse functions are bounded by π. \|tan(x)\| ≈ 1/d, where d is the distance from x to the nearest odd multiple of π/2. Over all binary32 arguments d ≥ 2⁻²⁹·² (the minimum, at `x = 0x6F79BE45`, P1.4), so \|tan\| ≤ about 6 · 10⁸, far below the overflow threshold 2¹²⁸. The P1.9 sweep confirms it |
 | UF (underflow) | The result is tiny and inexact (§4.6) |
 | NX (inexact) | The result is a number other than the exact cases of §4.4 |
 
@@ -299,13 +305,23 @@ For `x < 0` the table applies to `|x|` with RDN and RUP exchanged. NX is always 
 - **Interrupts and traps.** An `Xtrig` instruction in flight may be abandoned and later re-executed (§4.1). Because it has no side effects other than `rd` and `fflags`, which are written only on completion, re-execution is not visible.
 - **Debug and privilege.** The core is M-mode only. `Xtrig` is available in M-mode. No `Xtrig` enable bit is defined.
 
-## 6. Accuracy summary (filled in during Phase 1)
+## 6. Accuracy summary
 
-| Function | Domain swept | Engine | ε (proven, ulp) | Max error RNE/RMM (ulp) | Max error directed (ulp) | E1/E2 rate per directed mode | Exceptions added (E3, …) | Source |
+From the Phase 1 sweeps of the bit-accurate models (P1.9, [accuracy_report.md](accuracy_report.md)). ε is the analytic bound of the engine and the largest value measured; the guarantees of §4.2.2 need ε ≤ ¼. Errors are in ulp of the exact value `v`. The E1/E2 rate is the share of numeric results in each directed mode (RTZ, RDN, RUP), which is the same in all three.
+
+| Function | Domain swept | ε CORDIC, bound / measured (ulp) | ε POLY, bound / measured (ulp) | Max error RNE/RMM, CORDIC / POLY | Max error directed, CORDIC / POLY | E1+E2 per directed mode, CORDIC / POLY | Exceptions added | Source |
 |---|---|---|---|---|---|---|---|---|
-| sin, cos, tan | all 2³² inputs, 5 modes | CORDIC / POLY | TBD | TBD (< 1 required) | TBD | TBD | none yet | P1.9 |
-| atan, asin, acos | all 2³² inputs, 5 modes | CORDIC / POLY | TBD | TBD (< 1 required) | TBD | TBD | none yet | P1.9 |
-| atan2 | edge sets + random, 5 modes | CORDIC / POLY | TBD | TBD (< 1 required) | TBD | TBD (sampled) | none yet | P1.9 |
+| sin | all 2³² inputs, 5 modes | 2⁻³·⁹ / 2⁻⁴·⁹² | 2⁻⁴·⁹ / 2⁻⁵·⁰⁸ | 0.532 / 0.521 | 1.032 / 1.021 | 0.34 % / 0.05 % | none | P1.9 |
+| cos | all 2³² inputs, 5 modes | 2⁻³·⁹ / 2⁻⁴·⁹² | 2⁻⁴·⁹ / 2⁻⁵·⁰⁸ | 0.532 / 0.521 | 1.032 / 1.022 | 0.31 % / 0.04 % | none | P1.9 |
+| tan | all 2³² inputs, 5 modes | 2⁻³·¹ / 2⁻⁴·⁵⁴ | 2⁻³·⁹ / 2⁻⁵·⁰⁷ | 0.541 / 0.527 | 2.004 / 1.028 | 0.63 % / 0.10 % | none | P1.9 |
+| atan | all 2³² inputs, 5 modes | 2⁻⁴·⁴ / 2⁻⁵·⁷⁰ | 2⁻⁴·² / 2⁻⁵·⁸² | 0.517 / 0.511 | 1.017 / 1.011 | 0.02 % / 0.004 % | none | P1.9 |
+| asin | all 2³² inputs, 5 modes | 2⁻⁴·⁴ / 2⁻⁵·⁵⁷ | 2⁻⁴·² / 2⁻⁵·⁴¹ | 0.518 / 0.516 | 1.018 / 1.015 | 0.06 % / 0.01 % | none | P1.9 |
+| acos | all 2³² inputs, 5 modes | 2⁻⁴·⁴ / 2⁻⁵·⁶⁷ | 2⁻⁴·² / 2⁻⁵·⁷⁷ | 0.518 / 0.510 | 1.017 / 1.013 | 0.005 % / 0.001 % | none | P1.9 |
+| atan2 | 4 · 10⁸ random + 2.1 · 10⁶ edge pairs, 5 modes (sampled) | 2⁻⁴·⁴ / 2⁻⁴·⁸⁶ | 2⁻⁴·² / 2⁻⁵·³² | 0.520 / 0.517 | 2.007 / 1.015 | random 0.065 % / 0.009 %; edge set 0.035 % / 0.001 % | none | P1.9 |
+
+Directed-mode errors above 1 ulp are E2 results; those near 2 ulp are E2 steps across a power of two, within the (2 + ε) ulp(v) bound of §4.2.3.
+
+`atan2` results covered by the small-ratio rule (§4.6) are correctly rounded and are not counted in ε; in the random pairs they are 1.2 % of all results, in the edge set 11 %.
 
 ## 7. Conformance checks
 
@@ -326,3 +342,4 @@ An implementation conforms to `Xtrig` if, for every input and rounding mode, the
 | 0.9 | 2026-12-13 | First draft for review (P1.1) |
 | 0.91 | 2026-12-13 | §4.2 split into guarantees, known exceptions E1/E2 and open cases R1–R6 (decision AD3) |
 | 0.92 | 2026-12-19 | §4.2.2–§4.2.3: E1 (wrong side, still faithful) and E2 (overshoot by one value) restated precisely, as the golden reference checker (P1.3) implements them. Directed modes are correctly rounded outside E1 and E2 |
+| 0.93 | 2026-12-19 | Phase 1 results: §4.2.4 regions R1–R6 settled without new exceptions; §4.6 `T_f` = 2⁻¹² for all functions, the small-argument rule for `cos`, and the small-ratio rule for `atan2`; §4.7 minimum distance to an odd multiple of π/2; §6 filled in from the exhaustive sweeps (P1.4–P1.9) |

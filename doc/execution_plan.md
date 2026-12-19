@@ -26,7 +26,7 @@ The plan is organised into phases with **exit criteria** and **decision gates (G
 | D7 | Number format | IEEE-754 binary32 at the ISA level. The internal fixed-point width comes from the error analysis |
 | D8 | Functions | sin, cos, tan, atan, atan2, asin, acos (no hyperbolic or sqrt for now) |
 | D9 | Engines | **Equal candidates** behind `TRIG_IMPL`, sharing the FP32 front and back end. The winner is decided by measured energy per op |
-| D9a | CORDIC engine | Iterative, using only the iterations FP32 needs (about 28, not 40). `CORDIC_ITERS_PER_CYCLE` ∈ {1, 2, 4} trades latency against area |
+| D9a | CORDIC engine | Iterative, using only the iterations FP32 needs, not 40: 30 rotation and 32 vectoring iterations, set by the P1.5 error analysis ([cordic_model.md](cordic_model.md)) and confirmed on 2026-12-19. `CORDIC_ITERS_PER_CYCLE` ∈ {1, 2, 4} trades latency against area |
 | D9b | Polynomial engine | **Batched Estrin** only. A segment's coefficients are packed into **one wide ROM word**, so the ports do not scale with degree. Segmented minimax coefficients. `POLY_NUM_MULT` sets how many multipliers are shared |
 | D10 | Accuracy | ≤ 1 ulp (faithful) across the full FP32 range in RNE/RMM, IEEE-754 special values handled. Directed rounding modes have documented exceptions (E1, E2) and any unproven region is listed: [xtrig_isa_spec.md §4.2](xtrig_isa_spec.md#42-rounding-and-accuracy) |
 | D11 | Range reduction | Payne-Hanek, correct over the full FP32 range, with a fast path for small arguments |
@@ -121,15 +121,22 @@ Exit criteria: met, locally and in CI. **Phase 0 is complete**, apart from the d
 | 1.10 | **Early energy model:** for each engine configuration, estimate latency, operation counts (adds, shifts, multiplies, ROM reads) and a first-order energy per op. This narrows the configurations to build | `doc/energy_model.md` |
 | 1.11 | Freeze the encodings and the interface | **G2** |
 
-**Progress (2026-12-13):**
+**Progress (2026-12-19):**
 
 | ID | Status | Where |
 |---|---|---|
 | 1.1 | Draft for review: `Xtrig` ISA spec, plus a system architecture spec (core, FPU, coprocessor, timing rules, verification architecture) AD1, AD2, AD3 and AD5 confirmed; AD4, AD6 and AD7 to confirm at G2. `fp_lib/` block created (AD5) | [xtrig_isa_spec.md](xtrig_isa_spec.md), [architecture_spec.md](architecture_spec.md) |
 | 1.2 | Draft for review: signals, core-side contract (operand fetch, forwarding and hold, `rm` resolution, writeback and `fflags`), rules C1–C9 and X1–X13, kill, latency, timing diagrams, formal and cocotb checkers | [coprocessor_interface.md](coprocessor_interface.md) |
 | 1.3 | Done: correctly rounded golden reference (mpmath with Ziv's strategy) for all seven operations and five rounding modes, exact binary32 rounding with flags, and a conformance checker that classifies results as correct, faithful, E1 or E2 under ISA spec §4.2. 646 tests in `make model` and CI. ISA spec v0.92 restates E1/E2 precisely | [`coprocessor/model/`](../coprocessor/model/README.md) |
+| 1.4 | Done: exhaustive search over all inputs ≥ π/4. Worst case `0x6F79BE45`, reduced argument 2⁻²⁹·⁸⁶ quarter turns; 96 bits of 2/π per product (relative error ≤ 2⁻⁴⁰); fast path below π/4; pre-aligned 2/π ROM of 129 × 96 bits; 64 worst-case vectors. OF can never occur | [range_reduction.md](range_reduction.md), [`vectors/`](../coprocessor/model/vectors/) |
+| 1.5 | Done: C model of the shared datapath and an exponent-scaled CORDIC (relative precision for tiny angles and ratios at a fixed iteration count). W = 36, N = 30 rotation and 32 vectoring iterations, `T_f` = 2⁻¹². Error budget below ¼ for every function | [cordic_model.md](cordic_model.md), [`coprocessor/model/c/`](../coprocessor/model/c/) |
+| 1.6 | Done, **G1 decided 2026-12-19**: method A (√((1−x)(1+x)) + atan2) in both engines, square root internal in `fx_divsqrt`; double-iteration arcsine CORDIC measured at up to 2.2 · 10⁴ ulp near ±1 and rejected; asin polynomial (method C) recorded as a later option | [asin_acos_method.md](asin_acos_method.md) |
+| 1.7 | Done: sin/cos through the shared divider, −cos/sin in odd quadrants (no amplification near the poles); alternatives compared | [tan_method.md](tan_method.md) |
+| 1.8 | Done: Sollya fixed-point minimax tables (SIN 32 × deg 3, COS 64 × deg 3, ATAN 32 × deg 4), segment 0 in odd/even form, per-coefficient LSBs, one packed ROM word per segment (14.7 kbit in all), Estrin defined level by level for 1–4 multipliers, P = 36 | [poly_model.md](poly_model.md) |
+| 1.9 | Done: all 2³² inputs × 5 modes for the six single-input functions, 400 M random and 2.1 M edge pairs for atan2, and the Payne-Hanek worst cases, on both engines against an MPFR oracle. **No failures**; ε ≤ 2⁻⁴·⁵⁴ everywhere; E1+E2 0.001–0.63 % of directed results. One finding, fixed: atan2 with an exact tiny ratio now follows a small-ratio rule (ISA spec §4.6), which cut its directed-mode E1+E2 rate to 0.065 % (CORDIC) and 0.009 % (POLY) | [accuracy_report.md](accuracy_report.md), [ISA spec §6](xtrig_isa_spec.md#6-accuracy-summary) |
+| 1.10 | Done: latency and first-order energy for 12 configurations, with a sensitivity analysis. Shortlist: CORDIC k ∈ {2, 4} and POLY m ∈ {1, 2}, each with a 2-bit-per-cycle divider | [energy_model.md](energy_model.md) |
 
-**G1:** asin/acos approach. **G2:** spec freeze, after which P2–P4 can run in parallel.
+**G1:** asin/acos approach (decided 2026-12-19: √((1−x)(1+x)) followed by atan2, [asin_acos_method.md](asin_acos_method.md)). **G2:** spec freeze, after which P2–P4 can run in parallel.
 **Exit criteria:** both bit-accurate models meet ≤ 1 ulp in the sweeps, the specs are reviewed, and the energy model has shortlisted the configurations.
 
 ### Phase 2: RV32IM + Zicsr core

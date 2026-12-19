@@ -1,6 +1,6 @@
 # B-WCT26-1: Energy-efficient RISC-V ISA Extension for Trigonometric Functions
 
-> **Status:** Phase 0 (infrastructure) complete: toolchain, build system, style guide, CI and a hello-world flow check. Next: Phase 1 (specification and reference models). See [doc/execution_plan.md](doc/execution_plan.md).
+> **Status:** Phase 0 (infrastructure) complete. Phase 1 (specification and models) nearly complete: ISA, architecture and interface specs drafted; golden reference and bit-accurate C models of both engines, swept exhaustively; energy model and shortlist done. Gate G1 (asin/acos method) is decided; G2 (spec freeze) is next. See [doc/execution_plan.md](doc/execution_plan.md).
 
 ## Overview
 
@@ -96,7 +96,7 @@ The core stalls in EX while a coprocessor operation runs, and its hazard unit in
 |---|---|
 | [risc_v_core/](risc_v_core/) | 5-stage pipeline, CSR/trap unit, custom Zfinx FPU, core tests and formal |
 | [fp_lib/](fp_lib/) | Shared FP32 primitives (unpack, leading-zero count, sticky shifter, rounder, pipelined multiplier), used by the FPU and the coprocessor |
-| [coprocessor/](coprocessor/) | Trig coprocessor: common FP front/back-end, CORDIC and polynomial engines, Python models |
+| [coprocessor/](coprocessor/) | Trig coprocessor: common FP front/back-end, CORDIC and polynomial engines, golden reference and bit-accurate C models |
 | [integration/](integration/) | SoC top level: core + coprocessor + BRAM + UART + timer |
 | [software/](software/) | `xtrig.h` intrinsics, crt0/linker script, drivers, benchmarks |
 | [verification/](verification/) | RISCOF, Spike `Xtrig` extension, TestFloat, regression scripts |

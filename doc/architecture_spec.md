@@ -1,6 +1,6 @@
 # System Architecture Specification
 
-**Version:** 0.92 (draft for review; frozen at Gate G2)
+**Version:** 0.93 (draft for review; frozen at Gate G2)
 **Task:** P1.1 of the [execution plan](execution_plan.md), together with [xtrig_isa_spec.md](xtrig_isa_spec.md)
 **Scope:** the RV32IM + Zicsr + Zfinx core, its FPU, the `Xtrig` coprocessor and the rules that keep all three timeable and verifiable
 
@@ -178,12 +178,12 @@ req ─► xtrig_frontend ──special/small───────────�
 
 | Unit | Role | Shared by engines |
 |---|---|---|
-| `xtrig_frontend` | Unpack both operands (sign, exponent, normalised mantissa, class). Resolve every case in ISA spec §4.5 (NaN, ±∞, ±0, \|x\| > 1 for asin/acos, the atan2 table) and the small-argument rule (§4.6) **directly to a final result and flags**, bypassing the datapath | Yes |
+| `xtrig_frontend` | Unpack both operands (sign, exponent, normalised mantissa, class). Resolve every case in ISA spec §4.5 (NaN, ±∞, ±0, \|x\| > 1 for asin/acos, the atan2 table) and the small-argument rule (§4.6, `\|x\|` < 2⁻¹²) without the engine. Exact results go straight to the output; constants (π/2, π, …) and small-argument values go to `xtrig_backend` as a 62-bit `z`, so that `fp_round` rounds them correctly in every mode | Yes |
 | `xtrig_seq` | Table-driven FSM: for each operation, the list of steps (e.g. `tan` = reduce → engine sin/cos → divide → back end). Owns the kill and bounded-latency behaviour | Yes |
-| `xtrig_rr` | Range reduction for sin/cos/tan. A fast path for small exponents. **Payne-Hanek as a multi-cycle serial multiply:** 2/π is stored as 32-bit words in a synchronous ROM indexed by the exponent, and the 24-bit mantissa is multiplied by one word per cycle with accumulation. Outputs the quadrant (2 bits) and the reduced argument as a normalised fixed-point mantissa plus exponent, so tiny reduced arguments keep relative precision. Sizes come from P1.4 | Yes |
-| `cordic_engine` | Rotation mode (sin, cos) and vectoring mode (atan, atan2). X/Y/Z registers of internal width `W` (P1.5). Arctan constants in a generated `localparam` ROM. `CORDIC_ITERS_PER_CYCLE` ∈ {1, 2, 4} unrolls the step | — |
-| `poly_engine` | Segment select from the top bits of the argument. **One packed ROM word per segment** holding all coefficients (synchronous read). Estrin evaluation scheduled over `POLY_NUM_MULT` instances of `mul_pipe` | — |
-| `fx_divsqrt` | Fixed-point radix-2 division and square root for `tan` (sin/cos), asin/acos (√((1−x)(1+x)), per G1), and the polynomial engine's atan reductions (1/x, y/x). Same algorithm as `fpu_divsqrt`, at the internal width | Yes |
+| `xtrig_rr` | Range reduction for sin/cos/tan, in quarter turns (`x · 2/π = n + f`, `\|f\|` ≤ ½). **Payne-Hanek as a multi-cycle serial multiply:** a 96-bit window of 2/π, pre-aligned per exponent in a synchronous ROM (129 × 96 bits), is multiplied by the 24-bit mantissa one 32-bit word per cycle with accumulation (3 cycles). Fast path for `\|x\|` < π/4: `n` = 0 and 64 bits of 2/π (2 cycles). Outputs the quadrant (2 bits) and `\|f\|` as a normalised mantissa plus exponent, so tiny reduced arguments (down to 2⁻³⁰) keep relative precision. [range_reduction.md](range_reduction.md) | Yes |
+| `cordic_engine` | Rotation mode (sin, cos; angles in quarter turns) and vectoring mode (atan, atan2; radians). **Exponent-scaled:** for an angle or ratio of about 2⁻ᵏ it starts at iteration `k − 1` and holds the small registers scaled by 2ᵏ, so every result keeps relative precision with a fixed iteration count. X/Y/Z registers of `W` = 36 fraction bits; 30 rotation and 32 vectoring iterations. Angle and inverse-gain constants in generated `localparam` ROMs indexed by iteration and start index. `CORDIC_ITERS_PER_CYCLE` ∈ {1, 2, 4} unrolls the step. [cordic_model.md](cordic_model.md) | — |
+| `poly_engine` | Segment select from the top bits of the argument. **One packed ROM word per segment** holding all coefficients (synchronous read): SIN 32 × 114 bits, COS 64 × 107, ATAN 32 × 130. Segment 0 uses the odd/even form `x · P(x²)` or `P(x²)` for relative precision near 0. Estrin evaluation, fixed level by level, scheduled over `POLY_NUM_MULT` instances of `mul_pipe` (36 × 36 bits). [poly_model.md](poly_model.md) | — |
+| `fx_divsqrt` | Fixed-point digit-recurrence division and square root (`F` = 36 bits, `DIVSQRT_BITS_PER_CYCLE` bits per cycle) for `tan` (sin/cos, or −cos/sin in odd quadrants), asin/acos (√((1−x)(1+x)), per G1), and the polynomial engine's atan (y/x after the octant fold), and the `atan2` small-ratio rule (ISA spec §4.6: a zero remainder of y/x for x > 0 marks an exact quotient). Same algorithm as `fpu_divsqrt`, at the internal width. [tan_method.md](tan_method.md), [asin_acos_method.md](asin_acos_method.md) | Yes |
 | `xtrig_backend` | Reconstruction (quadrant, sign, π/2 − θ and π − θ offsets, as fixed-point constant adds), then LZC, normalise, `fp_round` with the operation's `rm`, pack, and flags (NX and UF per ISA spec §4.4 and §4.6) | Yes |
 
 Only the engine differs between `TRIG_IMPL = "CORDIC"` and `"POLY"`. `TRIG_IMPL = "NONE"` removes the coprocessor and sets `XTRIG_OP_MASK = 0` in the core decoder, which is the `libm` baseline build.
@@ -332,3 +332,4 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13. AD4, AD6 and AD7 are propose
 | 0.9 | 2026-12-13 | First draft for review (P1.1) |
 | 0.91 | 2026-12-13 | AD1, AD2, AD3 and AD5 confirmed. `fp_lib/` block created |
 | 0.92 | 2026-12-13 | §5.3 now summarises the `xu` port and refers to coprocessor_interface.md for its rules |
+| 0.93 | 2026-12-19 | §7.1 units updated with the Phase 1 model results: quarter-turn range reduction with a fast path, exponent-scaled CORDIC, polynomial ROM sizes and segment-0 form, `fx_divsqrt` uses, front-end constants and small arguments rounded by `fp_round`; `atan2` small-ratio rule in `fx_divsqrt`; asin/acos method fixed at G1 |

@@ -19,7 +19,7 @@ The Makefiles put the repository's `.venv` first on `PATH` themselves, so `make`
 
 | Target | What it runs | Output (per block) |
 |---|---|---|
-| `make model` | pytest on the Python models in [`coprocessor/model/`](../coprocessor/model/README.md) (golden reference, conformance checker). No simulator needed | `coprocessor/build/model/junit.xml` |
+| `make model` | Builds the C bit-accurate model's library, then runs pytest on the models in [`coprocessor/model/`](../coprocessor/model/README.md) (golden reference, conformance checker, C model against mpmath). No simulator needed. The exhaustive accuracy sweeps are run separately (`coprocessor/model/c/run_sweeps.sh`, hours) | `coprocessor/build/model/junit.xml`, `libxtrig.so` |
 | `make lint` | Verilator `--lint-only -Wall` on each block's RTL, then on its formal harness with `-DFORMAL`. Any warning fails | none |
 | `make sim` | Each block's cocotb tests on Verilator, through pytest | `build/sim/<top>/` (Verilator build, `results.xml`, `dump.vcd` with `WAVES=1`), `build/sim/junit.xml` |
 | `make formal` | Each block's SymbiYosys jobs (`formal/*.sby`) | `build/formal/<job>_<task>/` (logs, counterexample and cover traces) |

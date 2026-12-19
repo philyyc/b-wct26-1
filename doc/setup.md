@@ -83,7 +83,7 @@ brew install gawk gnu-sed make gmp mpfr libmpc isl zlib expat texinfo flock libs
 |---|---|
 | `gawk gnu-sed make gmp mpfr libmpc isl zlib expat texinfo flock libslirp` | RISC-V GCC (`make` provides GNU make 4 as `gmake`) |
 | `dtc` | Spike |
-| `gmp mpfr mpfi fplll libxml2` | Sollya |
+| `gmp mpfr mpfi fplll libxml2` | Sollya; `gmp` and `mpfr` also build the C model's sweep program (`make -C coprocessor/model/c tools`) |
 | `python@3.12` | Python virtual environment |
 
 ### 2. OSS CAD Suite

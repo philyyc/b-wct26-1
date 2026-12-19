@@ -6,6 +6,7 @@ under the rules of doc/xtrig_isa_spec.md §4:
 
   NaN, exact and constant results (§4.3–§4.5)   must match the reference bit for bit
   small arguments, |x| < T_f (§4.6)             must be correctly rounded, once T_f is known
+  atan2 with x > 0 and an exact y/x below T_f    the same (small-ratio rule, §4.6)
   RNE, RMM (§4.2.2)                             correctly rounded, or faithful
   RTZ, RDN, RUP (§4.2.2–§4.2.3)                 correctly rounded, or exception E1 or E2
   flags (§4.3–§4.7)                             NV, DZ, OF and NX exactly; UF from the result
@@ -114,7 +115,9 @@ def check(
         accepted only if v lies within eps ulp of the binary32 value involved.
     small_arg_thresholds: T_f per operation, as a binary32 bit pattern of the
         threshold magnitude (set in P1.5). Results for |x| < T_f must then be
-        correctly rounded. Operations not listed have no such rule yet.
+        correctly rounded. For ATAN2 the threshold applies to the quotient y/x
+        when x > 0 and y/x is exactly representable (small-ratio rule).
+        Operations not listed have no such rule.
     """
     op, rm = Op(op), RoundingMode(rm)
     res_flags = Flags(res_flags)
@@ -124,7 +127,7 @@ def check(
         return Check(verdict, err, ref.bits, ref.flags, reason)
 
     # NaN, exact and constant results: bit for bit, flags included.
-    if ref.kind is not Kind.APPROX or _is_small_arg(op, a, small_arg_thresholds):
+    if ref.kind is not Kind.APPROX or _is_small_arg(op, a, b, small_arg_thresholds):
         v = true_value(op, a, b, VALUE_PREC)
         err = None if v is None else ulp_error(res_bits, v)
         if (res_bits, res_flags) == (ref.bits, ref.flags):
@@ -181,9 +184,15 @@ def _within_eps(v: mpmath.mpf, eps: Fraction):
     return pred
 
 
-def _is_small_arg(op: Op, a: int, thresholds: Optional[Mapping[Op, int]]) -> bool:
+def _is_small_arg(op: Op, a: int, b: Optional[int], thresholds: Optional[Mapping[Op, int]]) -> bool:
     if not thresholds or op not in thresholds or not fp32.is_finite(a):
         return False
+    if op is Op.ATAN2:
+        if b is None or fp32.sign_of(b):
+            return False
+        a = fp32.exact_quotient(a, b)  # the rule looks at y/x, and only when it is exact
+        if a is None:
+            return False
     return fp32.abs_bits(a) < fp32.abs_bits(thresholds[op])
 
 

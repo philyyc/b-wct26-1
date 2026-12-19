@@ -2,7 +2,7 @@
 
 **Project:** Energy-efficient RISC-V ISA Extension for Trigonometric Functions
 **Status:** Baseline, reviewed 2026-12-13
-**Last updated:** 2026-12-13
+**Last updated:** 2026-12-19
 
 The plan is organised into phases with **exit criteria** and **decision gates (G#)**. It has no fixed dates. Work is done by one person with AI assistance, so each task is sized to finish and verify in one or a few sessions. Later phases can overlap earlier ones where the dependency graph below allows it.
 
@@ -28,7 +28,7 @@ The plan is organised into phases with **exit criteria** and **decision gates (G
 | D9 | Engines | **Equal candidates** behind `TRIG_IMPL`, sharing the FP32 front and back end. The winner is decided by measured energy per op |
 | D9a | CORDIC engine | Iterative, using only the iterations FP32 needs (about 28, not 40). `CORDIC_ITERS_PER_CYCLE` ∈ {1, 2, 4} trades latency against area |
 | D9b | Polynomial engine | **Batched Estrin** only. A segment's coefficients are packed into **one wide ROM word**, so the ports do not scale with degree. Segmented minimax coefficients. `POLY_NUM_MULT` sets how many multipliers are shared |
-| D10 | Accuracy | ≤ 1 ulp across the full FP32 range, IEEE-754 special values handled |
+| D10 | Accuracy | ≤ 1 ulp (faithful) across the full FP32 range in RNE/RMM, IEEE-754 special values handled. Directed rounding modes have documented exceptions (E1, E2) and any unproven region is listed: [xtrig_isa_spec.md §4.2](xtrig_isa_spec.md#42-rounding-and-accuracy) |
 | D11 | Range reduction | Payne-Hanek, correct over the full FP32 range, with a fast path for small arguments |
 | D12 | Encoding | custom-0, R-type. `funct7` selects the op, `funct3` = `rm` (the F-extension convention), and unary ops use `rs2 = x0`. See the README |
 | D13 | Verification | Verilator + cocotb, RISCOF (Sail/Spike), SymbiYosys |
@@ -44,10 +44,10 @@ The plan is organised into phases with **exit criteria** and **decision gates (G
 
 - **A1.** Zicsr is in scope. It is required for traps and interrupts and for `fcsr` (Zfinx). The `mcycle`/`minstret` counters are included because the benchmarks need them.
 - **A2.** Single-hart, M-mode only, no MMU, no caches. Instructions and data are in on-chip BRAM.
-- **A3.** The core **blocks** in EX while a coprocessor operation runs. A non-blocking variant with a scoreboard is in the backlog.
+- **A3.** The core **blocks** in EX while any multi-cycle operation runs: the coprocessor, the FPU, the multiplier and the divider (architecture decision AD1, confirmed for the MVP). Non-blocking issue with a scoreboard is revisited after the MVP (backlog).
 - **A4.** The coprocessor has its own datapath and does **not** share the core FPU, so the two engines can be compared fairly.
 - **A5.** The C extension (compressed instructions) is out of scope.
-- **A6.** Results are faithfully rounded (≤ 1 ulp) but **not** guaranteed to be correctly rounded. `rm` is applied to the final rounding of the internal wider result.
+- **A6.** Results are faithfully rounded (≤ 1 ulp) in RNE/RMM but **not** guaranteed to be correctly rounded. `rm` is applied to the final rounding of the internal wider result, so the directed modes have the exceptions documented in the ISA spec (AD3).
 
 ---
 
@@ -109,17 +109,25 @@ Exit criteria: met, locally and in CI. **Phase 0 is complete**, apart from the d
 
 | ID | Task | Output |
 |---|---|---|
-| 1.1 | **Xtrig ISA spec:** encodings (D12), semantics, `rm`, `fflags`, special values (±0, ±∞, NaN, subnormals), illegal-instruction cases | `doc/xtrig_isa_spec.md` |
+| 1.1 | **Xtrig ISA spec:** encodings (D12), semantics, `rm`, `fflags`, special values (±0, ±∞, NaN, subnormals), illegal-instruction cases. **System architecture spec:** core, FPU and coprocessor structure, timing rules, verification architecture | `doc/xtrig_isa_spec.md`, `doc/architecture_spec.md` |
 | 1.2 | **Coprocessor interface spec:** issue channel (op, rs1, rs2, rm, valid/ready), result channel (data, fflags, valid/ready), flush/kill, timing diagrams | `doc/coprocessor_interface.md` |
 | 1.3 | **Golden reference model** in Python using mpmath at high precision, rounded to binary32, plus ulp-error utilities | `coprocessor/model/reference.py` |
 | 1.4 | **Payne-Hanek study:** number of bits of 2/π needed, reduction-result width, a fast-path threshold, and the worst-case inputs to use as test vectors | Design note + vector list |
-| 1.5 | **Bit-accurate CORDIC model:** internal width, iteration count, guard bits, and the small-argument path (sin x ≈ x). Prove ≤ 1 ulp | `coprocessor/model/cordic_model.py` + error report |
+| 1.5 | **Bit-accurate CORDIC model:** internal width, iteration count, guard bits, and the small-argument path (sin x ≈ x). Prove ≤ 1 ulp | `coprocessor/model/` (C, decision AD2) + error report |
 | 1.6 | **asin/acos method:** compare (1−x)(1+x) followed by sqrt with double-iteration arcsine CORDIC, including accuracy near ±1 and whether sqrt is internal | Design note, **G1** |
 | 1.7 | **tan method:** a sin/cos divide (internal divider) vs alternatives, and the accuracy cost | Design note |
-| 1.8 | **Bit-accurate polynomial model:** segmentation, degree, minimax coefficients (Sollya), and the packed ROM layout (word width, depth, distributed vs block ROM). Estrin evaluation for 1–N shared multipliers. Prove ≤ 1 ulp | `coprocessor/model/poly_model.py` + ROM layout note |
-| 1.9 | **Exhaustive model sweeps:** all 2³² inputs for the single-input functions (in C or vectorised for speed), plus large random and edge sets for atan2 | Accuracy report |
+| 1.8 | **Bit-accurate polynomial model:** segmentation, degree, minimax coefficients (Sollya), and the packed ROM layout (word width, depth, distributed vs block ROM). Estrin evaluation for 1–N shared multipliers. Prove ≤ 1 ulp | `coprocessor/model/` (C, decision AD2) + ROM layout note |
+| 1.9 | **Exhaustive model sweeps:** all 2³² inputs and all rounding modes for the single-input functions, run on the C model, plus large random and edge sets for atan2. Faithfulness in RNE/RMM, and the rate of exceptions E1/E2 in the directed modes | Accuracy report, ISA spec §6 |
 | 1.10 | **Early energy model:** for each engine configuration, estimate latency, operation counts (adds, shifts, multiplies, ROM reads) and a first-order energy per op. This narrows the configurations to build | `doc/energy_model.md` |
 | 1.11 | Freeze the encodings and the interface | **G2** |
+
+**Progress (2026-12-13):**
+
+| ID | Status | Where |
+|---|---|---|
+| 1.1 | Draft for review: `Xtrig` ISA spec, plus a system architecture spec (core, FPU, coprocessor, timing rules, verification architecture) AD1, AD2, AD3 and AD5 confirmed; AD4, AD6 and AD7 to confirm at G2. `fp_lib/` block created (AD5) | [xtrig_isa_spec.md](xtrig_isa_spec.md), [architecture_spec.md](architecture_spec.md) |
+| 1.2 | Draft for review: signals, core-side contract (operand fetch, forwarding and hold, `rm` resolution, writeback and `fflags`), rules C1–C9 and X1–X13, kill, latency, timing diagrams, formal and cocotb checkers | [coprocessor_interface.md](coprocessor_interface.md) |
+| 1.3 | Done: correctly rounded golden reference (mpmath with Ziv's strategy) for all seven operations and five rounding modes, exact binary32 rounding with flags, and a conformance checker that classifies results as correct, faithful, E1 or E2 under ISA spec §4.2. 646 tests in `make model` and CI. ISA spec v0.92 restates E1/E2 precisely | [`coprocessor/model/`](../coprocessor/model/README.md) |
 
 **G1:** asin/acos approach. **G2:** spec freeze, after which P2–P4 can run in parallel.
 **Exit criteria:** both bit-accurate models meet ≤ 1 ulp in the sweeps, the specs are reviewed, and the energy model has shortlisted the configurations.
@@ -176,7 +184,7 @@ Exit criteria: met, locally and in CI. **Phase 0 is complete**, apart from the d
 | 5.1 | SoC top: core, coprocessor, instruction/data BRAM, simple bus, UART, timer (`mtime`/`mtimecmp`) | `integration/rtl/` |
 | 5.2 | Software base: crt0, linker script, UART printf, trap handler | `software/lib/` |
 | 5.3 | `xtrig.h` intrinsics using `.insn`, plus a trap-handler fallback that emulates `Xtrig` with `libm` | `software/include/` |
-| 5.4 | Spike extension implementing `Xtrig` with bit-accurate model semantics, for lock-step co-simulation | `verification/spike/` |
+| 5.4 | Spike extension implementing `Xtrig` by linking the C bit-accurate model, for lock-step co-simulation | `verification/spike/` |
 | 5.5 | Full-system Verilator simulation that runs benchmarks and compares against Spike | `integration/tb/` |
 | 5.6 | Benchmarks: per-function microbenchmarks, plus kernels such as a rotation/Park–Clarke transform, FFT twiddle generation and atan2 over an array. Each runs as HW `Xtrig` and as `libm` on the Zfinx FPU | `software/benchmarks/` |
 
@@ -253,7 +261,7 @@ The MEng project used Python `math` rather than a full model, to avoid a model a
 
 ## 7. Backlog / stretch goals
 
-- A non-blocking coprocessor with a scoreboard.
+- Non-blocking issue with a scoreboard for the coprocessor and the FPU, after the MVP (AD1).
 - A `sincos` instruction with two results.
 - Hyperbolic functions and sqrt via hyperbolic CORDIC.
 - Extra baselines: soft-float RV32IM, and a latency-matched dummy coprocessor.

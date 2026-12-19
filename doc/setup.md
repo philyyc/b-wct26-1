@@ -255,7 +255,7 @@ Open a new terminal (so `~/.zprofile` runs), then from the repository root:
 
 ```sh
 make check-env    # every tool and its version; fails if a tool needed by `make all` is missing
-make all          # lint, sim, formal and synth on the hello-world design
+make all          # model tests, then lint, sim, formal and synth on the hello-world design
 make sw-run       # build the Zfinx smoke test and run it on Spike
 ```
 

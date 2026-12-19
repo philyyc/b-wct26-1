@@ -8,7 +8,7 @@ From the repository root, in a terminal where the tools are on `PATH` (a new ter
 
 ```sh
 make check-env   # list the tools found, with their versions
-make all         # lint, sim, formal, synth: the checks CI runs
+make all         # model, lint, sim, formal, synth: the checks CI runs
 make sw-run      # build the bare-metal programs and run them on Spike
 make help        # every target
 ```
@@ -19,11 +19,12 @@ The Makefiles put the repository's `.venv` first on `PATH` themselves, so `make`
 
 | Target | What it runs | Output (per block) |
 |---|---|---|
+| `make model` | pytest on the Python models in [`coprocessor/model/`](../coprocessor/model/README.md) (golden reference, conformance checker). No simulator needed | `coprocessor/build/model/junit.xml` |
 | `make lint` | Verilator `--lint-only -Wall` on each block's RTL, then on its formal harness with `-DFORMAL`. Any warning fails | none |
 | `make sim` | Each block's cocotb tests on Verilator, through pytest | `build/sim/<top>/` (Verilator build, `results.xml`, `dump.vcd` with `WAVES=1`), `build/sim/junit.xml` |
 | `make formal` | Each block's SymbiYosys jobs (`formal/*.sby`) | `build/formal/<job>_<task>/` (logs, counterexample and cover traces) |
 | `make synth` | Yosys generic synthesis of each block's top through yosys-slang, with `check -assert` | `build/synth/<top>_stat.txt` (cell counts), `build/synth/<top>.log` |
-| `make all` | `lint sim formal synth` | |
+| `make all` | `model lint sim formal synth` | |
 | `make sw` | Builds each program in `software/tests/<name>/` for Spike | `software/build/<name>.elf`, `<name>.dump` (disassembly) |
 | `make sw-run` | `sw`, then runs each program on Spike. A non-zero exit status fails | |
 | `make fpga` | FPGA build. No board is chosen until Gate G5, so it prints a notice and succeeds | |
@@ -49,10 +50,10 @@ mk/
   hdl.mk                 lint/sim/formal/synth rules shared by every HDL block
   verilator_lint.vlt     project-wide Verilator lint waivers (none yet)
   check_env.sh           tool version report (make check-env)
-pytest.ini               lets every tb/ import verification/scripts/
+pytest.ini               lets every test import verification/scripts/ and coprocessor/model/
 verification/scripts/
   cocotb_flow.py         shared cocotb runner used by every testbench
-<block>/                 risc_v_core, coprocessor, integration, verification/hello_world
+<block>/                 fp_lib, risc_v_core, coprocessor, integration, verification/hello_world
   Makefile               sets BLOCK, TOP, FORMAL_TOP, FORMAL_SRCS; includes mk/hdl.mk
   rtl/sources.f          RTL files in compile order, packages first
   rtl/*.sv
@@ -79,7 +80,7 @@ include ../../mk/hdl.mk
 
 1. Write the RTL in `rtl/`, following [coding_style.md](coding_style.md).
 2. List the files in `rtl/sources.f`, packages first.
-3. Set `TOP` in the block's Makefile (the placeholder names `core_top`, `trig_coproc` and `soc_top` can change).
+3. Set `TOP` in the block's Makefile (the placeholder names `fp_lib_top`, `core_top`, `trig_coproc` and `soc_top` can change).
 4. Add `tb/test_<module>.py` with cocotb tests and a pytest entry point (copy the pattern from [`test_hello_stage.py`](../verification/hello_world/tb/test_hello_stage.py)).
 5. Add a formal harness and `.sby` job where the block has protocol or invariant properties, and set `FORMAL_TOP` and `FORMAL_SRCS`.
 6. Run `make -C <block> lint sim formal synth`.
@@ -148,9 +149,9 @@ The engine is `smtbmc yices`. z3, Boolector and Bitwuzla are also installed for 
 |---|---|
 | Tools | OSS CAD Suite `2026-12-13` (Linux x64), cached between runs by `actions/cache`, and sv2v `v0.0.13`. The same versions as [setup.md](setup.md) |
 | Python | Python 3.12 from `actions/setup-python`, then `.venv` from `requirements.txt`, the same layout as a local checkout |
-| Checks | `make check-env`, `make lint`, `make sim`, `make formal`, `make synth` |
+| Checks | `make check-env`, `make model`, `make lint`, `make sim`, `make formal`, `make synth` |
 | Report | `make compat`. Its table is added to the run's summary page |
-| Artifacts | cocotb and JUnit results, formal logs and traces, synthesis reports and compatibility logs, kept for 14 days, uploaded even when a step fails |
+| Artifacts | model, cocotb and JUnit results, formal logs and traces, synthesis reports and compatibility logs, kept for 14 days, uploaded even when a step fails |
 
 Runs of the same branch cancel older ones still in progress. The job has read-only access to the repository.
 

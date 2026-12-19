@@ -4,20 +4,21 @@
 include mk/config.mk
 
 # HDL blocks, in the order they are checked. Each has a Makefile built on mk/hdl.mk.
-HDL_DIRS := verification/hello_world risc_v_core coprocessor integration
+HDL_DIRS := verification/hello_world fp_lib risc_v_core coprocessor integration
 
 MAKEFLAGS += --no-print-directory
 
-.PHONY: help all lint sim formal synth sw sw-run fpga compat check-env clean
+.PHONY: help all model lint sim formal synth sw sw-run fpga compat check-env clean
 
 help:
 	@echo "B-WCT26-1 build targets"
 	@echo ""
+	@echo "  make model      tests of the Python models (golden reference, checker)"
 	@echo "  make lint       Verilator -Wall lint of every HDL block"
 	@echo "  make sim        cocotb tests on Verilator (WAVES=1 records a VCD)"
 	@echo "  make formal     SymbiYosys proofs and cover checks"
 	@echo "  make synth      Yosys synthesis check (generic cells) via yosys-slang"
-	@echo "  make all        lint, sim, formal and synth: the checks CI runs"
+	@echo "  make all        model, lint, sim, formal and synth: the checks CI runs"
 	@echo "  make sw         build the bare-metal programs in software/tests"
 	@echo "  make sw-run     build them and run each on Spike"
 	@echo "  make fpga       FPGA build (no board until Gate G5)"
@@ -28,7 +29,14 @@ help:
 	@echo "HDL blocks: $(HDL_DIRS)"
 	@echo "Run one block only with, e.g.: make -C verification/hello_world sim"
 
-all: lint sim formal synth
+all: model lint sim formal synth
+
+# Python model tests: plain pytest, no simulator (coprocessor/model/README.md).
+MODEL_TESTS := coprocessor/model/tests
+model:
+	@echo "[model] pytest $(MODEL_TESTS)"
+	@mkdir -p coprocessor/build/model
+	$(PYTHON) -m pytest $(PYTEST_FLAGS) --junitxml=coprocessor/build/model/junit.xml $(MODEL_TESTS)
 
 lint sim formal synth:
 	@for d in $(HDL_DIRS); do $(MAKE) -C $$d $@ || exit 1; done

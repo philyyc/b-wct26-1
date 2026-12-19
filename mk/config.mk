@@ -12,9 +12,12 @@ REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 # cocotb's generated Verilator makefiles call `python3` by name, so the venv's
 # interpreter must win over any other Python on PATH.
 VENV ?= $(REPO_ROOT)/.venv
+# PYTHON names the venv's interpreter directly: make runs a recipe without
+# shell syntax through its own PATH lookup, which ignores the export below.
 ifneq ($(wildcard $(VENV)/bin/python3),)
   export PATH := $(VENV)/bin:$(PATH)
   export VIRTUAL_ENV := $(VENV)
+  PYTHON ?= $(VENV)/bin/python3
 endif
 PYTHON ?= python3
 

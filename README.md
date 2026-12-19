@@ -67,7 +67,7 @@ The encoding follows the conventions of the standard F extension, as Zfinx code 
 - `funct3` carries the rounding mode `rm`, applied to the final rounding of the internal extended-precision result. `DYN` uses `fcsr.frm`, and the reserved values `101`/`110` raise an illegal-instruction trap.
 - Exception flags (NV, OF, UF, NX) accumulate in `fcsr.fflags`.
 
-The full specification will be in `doc/xtrig_isa_spec.md` (Phase 1). Software uses a stock RISC-V GCC with `.insn` wrappers in `software/include/xtrig.h`, for example `float y = xtrig_sin(x);`.
+The full specification is in [doc/xtrig_isa_spec.md](doc/xtrig_isa_spec.md) (draft, frozen at Gate G2), and the system architecture in [doc/architecture_spec.md](doc/architecture_spec.md). Software uses a stock RISC-V GCC with `.insn` wrappers in `software/include/xtrig.h`, for example `float y = xtrig_sin(x);`.
 
 ## Architecture
 
@@ -95,6 +95,7 @@ The core stalls in EX while a coprocessor operation runs, and its hazard unit in
 | Directory | Contents |
 |---|---|
 | [risc_v_core/](risc_v_core/) | 5-stage pipeline, CSR/trap unit, custom Zfinx FPU, core tests and formal |
+| [fp_lib/](fp_lib/) | Shared FP32 primitives (unpack, leading-zero count, sticky shifter, rounder, pipelined multiplier), used by the FPU and the coprocessor |
 | [coprocessor/](coprocessor/) | Trig coprocessor: common FP front/back-end, CORDIC and polynomial engines, Python models |
 | [integration/](integration/) | SoC top level: core + coprocessor + BRAM + UART + timer |
 | [software/](software/) | `xtrig.h` intrinsics, crt0/linker script, drivers, benchmarks |
@@ -128,7 +129,7 @@ Installed versions are pinned in [doc/setup.md](doc/setup.md).
 2. Check the tools are found, then run the checks CI runs:
    ```sh
    make check-env
-   make all          # lint, sim, formal, synth
+   make all          # model tests, lint, sim, formal, synth
    make sw-run       # build the bare-metal programs and run them on Spike
    ```
 3. Read [doc/build_system.md](doc/build_system.md) for the targets and conventions, and [doc/coding_style.md](doc/coding_style.md) before writing RTL. [verification/hello_world/](verification/hello_world/) is a complete example of a block.

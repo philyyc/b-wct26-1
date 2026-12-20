@@ -1,0 +1,41 @@
+# SymbiYosys job for core_pipeline (task P2.2). Run with `make formal`.
+#   bmc:   the properties in core_pipeline_formal.sv, from reset, for any
+#          instruction stream (bounded: pipeline proofs need BMC, as in
+#          riscv-formal)
+#   cover: load-use stall, taken transfer, trap, store and forwarding are
+#          reached within the depth (guards against vacuous proofs)
+# Keep [files] in step with ../rtl/sources.f.
+
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 16
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc yices
+
+[script]
+read_slang -D FORMAL -D RISCV_FORMAL core_pkg.sv decoder.sv regfile_3r1w.sv alu.sv branch_unit.sv forward_unit.sv hazard_unit.sv if_stage.sv id_stage.sv ex_stage.sv mem_stage.sv wb_stage.sv core_rvfi.sv core_pipeline.sv core_pipeline_formal.sv --top core_pipeline_formal
+prep -top core_pipeline_formal
+
+[files]
+../rtl/core_pkg.sv
+../rtl/decoder.sv
+../rtl/regfile_3r1w.sv
+../rtl/alu.sv
+../rtl/branch_unit.sv
+../rtl/forward_unit.sv
+../rtl/hazard_unit.sv
+../rtl/if_stage.sv
+../rtl/id_stage.sv
+../rtl/ex_stage.sv
+../rtl/mem_stage.sv
+../rtl/wb_stage.sv
+../rtl/core_rvfi.sv
+../rtl/core_pipeline.sv
+core_pipeline_formal.sv

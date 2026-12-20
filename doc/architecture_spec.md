@@ -231,7 +231,9 @@ The design target is **100 MHz on an AMD 7-series device (speed grade −1)**. U
 | T5 | **Iterative by default** (P3). Unrolling is a parameter, and its timing cost is measured rather than assumed |
 | T6 | Control signals with high fan-out (stage enables, mux selects for wide datapaths) come from registers, not from deep decode logic |
 
-**Proxy check (`make timing`, to be added in P2).** For each block's top level it runs Yosys `synth_ecp5` and `nextpnr-ecp5` (both in the installed OSS CAD Suite) and reports Fmax and the critical path. ECP5 fabric is slower than Artix-7, so the proxy target starts at **≥ 75 MHz** and is recalibrated once Vivado results exist. CI runs it and fails a block that falls below the target. This catches the MEng failure mode, one long path that limits the whole design, on the commit that introduces it.
+**Proxy check (`make timing`, added in P2.2).** For each block's top level it runs Yosys `synth_ecp5` and `nextpnr-ecp5` (both in the installed OSS CAD Suite) and reports Fmax and the critical path. ECP5 fabric is slower than Artix-7, so the proxy target starts at **≥ 75 MHz** and is recalibrated once Vivado results exist. CI runs it and fails a block that falls below the target. This catches the MEng failure mode, one long path that limits the whole design, on the commit that introduces it.
+
+First result (P2.2, 2026-12-20): `core_pipeline` reaches 67.8 MHz on ECP5. The critical path is a load result forwarded from WB to EX: BRAM output, load alignment, forwarding mux, ALU carry chain, result mux. That is deeper than T1 allows, and it follows from §5.1's 1-cycle load-use penalty with a synchronous data memory. Without load data on that path the pipeline reaches 81–82 MHz. The trade-off is open, and is listed with the P2.2 progress in the execution plan. CI does not run the check until it is decided.
 
 ## 10. Verification architecture
 

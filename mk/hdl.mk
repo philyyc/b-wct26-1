@@ -10,6 +10,10 @@
 #   FORMAL_TOP   formal wrapper module, linted with -DFORMAL      (optional)
 #   FORMAL_TOPS  several formal wrappers (optional, defaults to FORMAL_TOP)
 #   FORMAL_SRCS  formal wrapper source files                      (optional)
+#   FORMAL_DEFINES  extra defines for linting the formal wrappers, e.g.
+#                -DRISCV_FORMAL (optional; the .sby files set their own)
+#   TIMING_TOPS  timing wrappers for `make timing` (optional)
+#   TIMING_SRCS  their source files, compiled after rtl/sources.f  (optional)
 #
 # Conventions (doc/build_system.md):
 #   rtl/sources.f   ordered list of RTL files, packages first, one per line,
@@ -19,7 +23,7 @@
 #   tb/test_*.py    cocotb tests, each with a pytest entry point.
 #   formal/*.sby    SymbiYosys jobs.
 #
-# Targets: lint sim formal synth clean. Every output goes to build/.
+# Targets: lint sim formal synth timing clean. Every output goes to build/.
 # A block with no RTL, tests or proofs yet skips the step and succeeds.
 
 include $(dir $(lastword $(MAKEFILE_LIST)))config.mk
@@ -37,7 +41,7 @@ RTL_SRCS  := $(if $(wildcard $(FILELIST)),$(addprefix $(BLOCK_DIR)/,$(shell grep
 TB_TESTS  := $(wildcard $(TB_DIR)/test_*.py)
 SBY_FILES := $(wildcard $(FORMAL_DIR)/*.sby)
 
-.PHONY: lint sim formal synth clean
+.PHONY: lint sim formal synth timing clean
 
 lint:
 ifeq ($(strip $(RTL_SRCS)),)
@@ -48,8 +52,8 @@ else
 	  $(VERILATOR) $(VERILATOR_LINT_FLAGS) --top-module $$t $(RTL_SRCS) || exit 1; \
 	done
 	@for t in $(FORMAL_TOPS); do \
-	  echo "[$(BLOCK)] lint: $$t (-DFORMAL)"; \
-	  $(VERILATOR) $(VERILATOR_LINT_FLAGS) -DFORMAL --top-module $$t $(RTL_SRCS) $(addprefix $(BLOCK_DIR)/,$(FORMAL_SRCS)) || exit 1; \
+	  echo "[$(BLOCK)] lint: $$t (-DFORMAL $(FORMAL_DEFINES))"; \
+	  $(VERILATOR) $(VERILATOR_LINT_FLAGS) -DFORMAL $(FORMAL_DEFINES) --top-module $$t $(RTL_SRCS) $(addprefix $(BLOCK_DIR)/,$(FORMAL_SRCS)) || exit 1; \
 	done
 endif
 
@@ -85,6 +89,26 @@ else
 	  $(YOSYS) -q -m slang -l $(BUILD_DIR)/synth/$$t.log \
 	    -p "read_slang $(RTL_SRCS) --top $$t; synth -top $$t; check -assert; tee -q -o $(BUILD_DIR)/synth/$${t}_stat.txt stat" || exit 1; \
 	  echo "[$(BLOCK)] synth: cell report in $(BUILD_DIR)/synth/$${t}_stat.txt"; \
+	done
+endif
+
+# ECP5 proxy timing check (architecture spec §9, AD6): synth_ecp5, then
+# nextpnr-ecp5 out of context; fails if Fmax is below TIMING_MHZ.
+timing:
+ifeq ($(strip $(TIMING_TOPS)),)
+	@echo "[$(BLOCK)] timing: no timing wrappers yet, skipped"
+else
+	@mkdir -p $(BUILD_DIR)/timing
+	@for t in $(TIMING_TOPS); do \
+	  echo "[$(BLOCK)] timing: $$t (ECP5 $(TIMING_DEVICE), target $(TIMING_MHZ) MHz)"; \
+	  $(YOSYS) -q -m slang -l $(BUILD_DIR)/timing/$$t.synth.log \
+	    -p "read_slang $(RTL_SRCS) $(addprefix $(BLOCK_DIR)/,$(TIMING_SRCS)) --top $$t; synth_ecp5 -top $$t -json $(BUILD_DIR)/timing/$$t.json" || exit 1; \
+	  $(NEXTPNR_ECP5) --$(TIMING_DEVICE) --package $(TIMING_PACKAGE) --out-of-context \
+	    --freq $(TIMING_MHZ) --seed $(TIMING_SEED) --timing-allow-fail \
+	    --json $(BUILD_DIR)/timing/$$t.json --report $(BUILD_DIR)/timing/$${t}_report.json \
+	    -l $(BUILD_DIR)/timing/$$t.pnr.log > /dev/null 2>&1 || exit 1; \
+	  $(PYTHON) $(REPO_ROOT)/mk/timing_report.py $(BUILD_DIR)/timing/$${t}_report.json \
+	    $(BUILD_DIR)/timing/$$t.pnr.log $(TIMING_MHZ) || exit 1; \
 	done
 endif
 

@@ -24,6 +24,7 @@ The Makefiles put the repository's `.venv` first on `PATH` themselves, so `make`
 | `make sim` | Each block's cocotb tests on Verilator, through pytest | `build/sim/<top>/` (Verilator build, `results.xml`, `dump.vcd` with `WAVES=1`), `build/sim/junit.xml` |
 | `make formal` | Each block's SymbiYosys jobs (`formal/*.sby`) | `build/formal/<job>_<task>/` (logs, counterexample and cover traces) |
 | `make synth` | Yosys generic synthesis of each block's top through yosys-slang, with `check -assert` | `build/synth/<top>_stat.txt` (cell counts), `build/synth/<top>.log` |
+| `make timing` | ECP5 timing proxy (architecture spec §9): Yosys `synth_ecp5` and `nextpnr-ecp5` out of context on each block's timing wrappers, then [`mk/timing_report.py`](../mk/timing_report.py) prints Fmax, logic used and the critical path, and fails if Fmax is below `TIMING_MHZ` (75 by default). Not part of `make all` or CI yet | `build/timing/<top>_report.json`, `<top>.pnr.log`, `<top>.synth.log` |
 | `make all` | `model lint sim formal synth` | |
 | `make sw` | Builds each program in `software/tests/<name>/` for Spike | `software/build/<name>.elf`, `<name>.dump` (disassembly) |
 | `make sw-run` | `sw`, then runs each program on Spike. A non-zero exit status fails | |
@@ -54,12 +55,14 @@ pytest.ini               lets every test import verification/scripts/ and coproc
 verification/scripts/
   cocotb_flow.py         shared cocotb runner used by every testbench
 <block>/                 fp_lib, risc_v_core, coprocessor, integration, verification/hello_world
-  Makefile               sets BLOCK, TOP (or TOPS), FORMAL_TOP(S), FORMAL_SRCS; includes mk/hdl.mk
+  Makefile               sets BLOCK, TOP (or TOPS), FORMAL_TOP(S), FORMAL_SRCS, and optionally
+                         FORMAL_DEFINES, TIMING_TOPS, TIMING_SRCS; includes mk/hdl.mk
   rtl/sources.f          RTL files in compile order, packages first
   rtl/*.sv
   tb/test_<module>.py    cocotb tests and their pytest entry point
   formal/<module>.sby    SymbiYosys job
   formal/<module>_formal.sv
+  timing/<top>_timing.sv timing wrapper with registered inputs and outputs (make timing)
   build/                 generated, ignored by git
 ```
 
@@ -74,13 +77,18 @@ FORMAL_SRCS := formal/hello_stage_formal.sv
 include ../../mk/hdl.mk
 ```
 
-A block whose units are not yet instantiated under one top sets `TOPS` (and `FORMAL_TOPS`) to a list instead. Each module is then linted and synthesised on its own, with a cell report per module. [`risc_v_core/Makefile`](../risc_v_core/Makefile) does this for the P2.1 units until the pipeline top exists (convention confirmed 2026-12-20):
+A block whose units are not yet instantiated under one top sets `TOPS` (and `FORMAL_TOPS`) to a list instead. Each module is then linted and synthesised on its own, with a cell report per module (convention confirmed 2026-12-20). [`risc_v_core/Makefile`](../risc_v_core/Makefile) used it for the P2.1 units; from P2.2 it lists the pipeline and the RVFI tracker, which is only instantiated with `RISCV_FORMAL`:
 
 ```make
-TOPS        := decoder regfile_3r1w alu branch_unit
-FORMAL_TOPS := decoder_formal regfile_3r1w_formal
-FORMAL_SRCS := formal/decoder_formal.sv formal/regfile_3r1w_formal.sv
+TOP            := core_pipeline
+TOPS           := core_pipeline core_rvfi
+FORMAL_TOPS    := decoder_formal regfile_3r1w_formal core_pipeline_formal
+FORMAL_DEFINES := -DRISCV_FORMAL         # harness lint also covers the RVFI wiring
+TIMING_TOPS    := core_pipeline_timing
+TIMING_SRCS    := timing/core_pipeline_timing.sv
 ```
+
+A timing wrapper registers every input and output of the design, so each measured path starts and ends at a flip-flop as it would in the SoC (memory outputs come from BRAM registers). The target is set by `TIMING_MHZ`, the device by `TIMING_DEVICE` and `TIMING_PACKAGE`, and the placement seed by `TIMING_SEED`, all in `mk/config.mk`.
 
 `rtl/sources.f` is the single list of RTL files. `mk/hdl.mk` reads it for lint and synthesis, and `cocotb_flow.py` reads it for simulation. Lines starting with `//` are comments. The one exception is a SymbiYosys job: its `[files]` section must list the same files again, because SymbiYosys copies them into its work folder. Each `.sby` file says so in its header.
 

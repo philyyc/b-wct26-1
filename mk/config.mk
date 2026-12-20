@@ -26,6 +26,14 @@ VERILATOR ?= verilator
 YOSYS     ?= yosys
 SBY       ?= sby
 SV2V      ?= sv2v
+NEXTPNR_ECP5 ?= nextpnr-ecp5
+
+# ---- Timing proxy (make timing; architecture spec §9) ------------------------
+# ECP5 stands in for the AMD 7-series target until Vivado is available (G5).
+TIMING_MHZ     ?= 75
+TIMING_DEVICE  ?= 25k
+TIMING_PACKAGE ?= CABGA256
+TIMING_SEED    ?= 1
 
 # Verilator lint: every warning on, and warnings are errors. Project-wide
 # waivers live in mk/verilator_lint.vlt (see doc/coding_style.md).

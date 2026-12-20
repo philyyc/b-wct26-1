@@ -1,0 +1,392 @@
+// Five-stage in-order RV32I pipeline (task P2.2; architecture spec §5.1).
+//
+//   IF   if_stage     fetch PC, next-PC select; synchronous instruction memory
+//   ID   id_stage     decode, register-file read, exceptions found in ID,
+//                     forwarding select (forward_unit, registered into ID/EX)
+//   EX   ex_stage     forwarding muxes, ALU, branch unit, misaligned target
+//   MEM  mem_stage    data-memory request, misaligned access, commit point
+//   WB   wb_stage     load data, register-file write
+//   hazard_unit       load-use stall, branch flush, trap flush, next-PC select
+//   core_rvfi         RVFI retirement port (only with RISCV_FORMAL)
+//
+// This module is the pipeline on its own: it can be simulated and proved
+// without the CSR unit, the trap unit or the multi-cycle units, which later
+// tasks attach through the ports below and through hazard_unit. It holds the
+// pipeline registers; the stage modules are combinational.
+//
+// Timing:
+//   - One instruction per cycle when there is no hazard.
+//   - Forwarding from MEM and WB to both EX operands; results three or more
+//     instructions older come from the register file (write-first).
+//   - Load-use: one bubble. Taken branch or jump: two bubbles (resolved in EX,
+//     static not-taken prediction). Trap: three bubbles (taken in MEM).
+//
+// Memory ports (BRAM, no wait states, plan A2):
+//   imem  read: rdata is the word at the address of the last cycle with
+//         imem_req_o high, valid from the next cycle, and held while
+//         imem_req_o is low.
+//   dmem  read or write: on a read, rdata is valid in the next cycle. On a
+//         write, the bytes with dmem_be_o set are written at the clock edge.
+//         The address is word-aligned and the byte lanes select the bytes.
+//
+// Trap port (to the trap unit, P2.5): trap_o is high in the cycle an
+// instruction with an exception is at the commit point (MEM), with its cause,
+// PC and mtval. The pipeline squashes the younger instructions and fetches
+// next from trap_vector_i (sampled in that cycle; must be 4-byte aligned).
+// The trapping instruction retires without writing rd or memory.
+//
+// Instructions whose units come in later tasks (M, CSR, MRET, Xtrig) raise an
+// illegal-instruction exception for now (id_stage).
+//
+// Parameters:
+//   RESET_PC  first fetch address after reset (4-byte aligned)
+
+`default_nettype none
+
+module core_pipeline
+  import core_pkg::*;
+#(
+  parameter word_t RESET_PC = 32'h0000_0000
+) (
+  input  logic        clk_i,
+  input  logic        rst_i,
+
+  // Instruction memory
+  output logic        imem_req_o,
+  output word_t       imem_addr_o,
+  input  word_t       imem_rdata_i,
+
+  // Data memory
+  output logic        dmem_req_o,
+  output logic        dmem_we_o,
+  output logic [3:0]  dmem_be_o,
+  output word_t       dmem_addr_o,
+  output word_t       dmem_wdata_o,
+  input  word_t       dmem_rdata_i,
+
+  // Commit-point trap
+  output logic        trap_o,
+  output exc_cause_e  trap_cause_o,
+  output word_t       trap_pc_o,
+  output word_t       trap_tval_o,
+  input  word_t       trap_vector_i
+
+`ifdef RISCV_FORMAL
+  ,
+  // RVFI (core_rvfi)
+  output logic        rvfi_valid_o,
+  output logic [63:0] rvfi_order_o,
+  output word_t       rvfi_insn_o,
+  output logic        rvfi_trap_o,
+  output logic        rvfi_halt_o,
+  output logic        rvfi_intr_o,
+  output logic [1:0]  rvfi_mode_o,
+  output logic [1:0]  rvfi_ixl_o,
+  output reg_addr_t   rvfi_rs1_addr_o,
+  output reg_addr_t   rvfi_rs2_addr_o,
+  output word_t       rvfi_rs1_rdata_o,
+  output word_t       rvfi_rs2_rdata_o,
+  output reg_addr_t   rvfi_rd_addr_o,
+  output word_t       rvfi_rd_wdata_o,
+  output word_t       rvfi_pc_rdata_o,
+  output word_t       rvfi_pc_wdata_o,
+  output word_t       rvfi_mem_addr_o,
+  output logic [3:0]  rvfi_mem_rmask_o,
+  output logic [3:0]  rvfi_mem_wmask_o,
+  output word_t       rvfi_mem_rdata_o,
+  output word_t       rvfi_mem_wdata_o
+`endif
+);
+
+  // ---- Control ----------------------------------------------------------------------
+
+  pc_sel_e pc_sel;
+  logic    stall_front;
+  logic    flush_front;
+  logic    flush_ex;
+
+  // ---- IF -------------------------------------------------------------------------------
+
+  word_t ex_target;
+
+  if_stage #(
+    .RESET_PC (RESET_PC)
+  ) u_if_stage (
+    .clk_i           (clk_i),
+    .rst_i           (rst_i),
+    .pc_sel_i        (pc_sel),
+    .stall_i         (stall_front),
+    .branch_target_i (ex_target),
+    .trap_vector_i   (trap_vector_i),
+    .imem_req_o      (imem_req_o),
+    .imem_addr_o     (imem_addr_o)
+  );
+
+  // IF/ID: the fetch issued this cycle; its word arrives on imem_rdata_i.
+  logic  if_id_valid_q;
+  word_t if_id_pc_q;
+
+  always_ff @(posedge clk_i) begin
+    if (rst_i) begin
+      if_id_valid_q <= 1'b0;
+    end else if (flush_front) begin
+      if_id_valid_q <= 1'b0;
+    end else if (!stall_front) begin
+      if_id_valid_q <= imem_req_o;
+    end
+  end
+
+  always_ff @(posedge clk_i) begin
+    if (imem_req_o) if_id_pc_q <= imem_addr_o;
+  end
+
+  // ---- ID -------------------------------------------------------------------------------
+
+  reg_addr_t id_rs1;
+  reg_addr_t id_rs2;
+  word_t     id_rs1_val;
+  word_t     id_rs2_val;
+  logic      id_rs1_used;
+  logic      id_rs2_used;
+  id_ex_t    id_ex_d;
+  logic      ex_we;
+  logic      mem_we;
+  logic      id_ex_valid_q;
+  id_ex_t    id_ex_q;
+  logic      ex_mem_valid_q;
+  ex_mem_t   ex_mem_q;
+
+  assign ex_we  = id_ex_valid_q && id_ex_q.rd_we;
+  assign mem_we = ex_mem_valid_q && ex_mem_q.rd_we;
+
+  id_stage u_id_stage (
+    .pc_i       (if_id_pc_q),
+    .inst_i     (imem_rdata_i),
+    .rs1_o      (id_rs1),
+    .rs2_o      (id_rs2),
+    .rs1_val_i  (id_rs1_val),
+    .rs2_val_i  (id_rs2_val),
+    .ex_we_i    (ex_we),
+    .ex_rd_i    (id_ex_q.rd),
+    .mem_we_i   (mem_we),
+    .mem_rd_i   (ex_mem_q.rd),
+    .rs1_used_o (id_rs1_used),
+    .rs2_used_o (id_rs2_used),
+    .id_ex_o    (id_ex_d)
+  );
+
+  // Register file. Written in WB; the write-first bypass makes a write visible
+  // to a read in ID in the same cycle. rs3 is for the Zfinx FMA (Phase 3).
+  logic      wb_we;
+  reg_addr_t wb_waddr;
+  word_t     wb_wdata;
+
+  regfile_3r1w u_regfile (
+    .clk_i      (clk_i),
+    .rs1_addr_i (id_rs1),
+    .rs1_data_o (id_rs1_val),
+    .rs2_addr_i (id_rs2),
+    .rs2_data_o (id_rs2_val),
+    .rs3_addr_i ('0),
+    /* verilator lint_off PINCONNECTEMPTY */  // rs3 unused until Zfinx FMA (P3.6)
+    .rs3_data_o (),
+    /* verilator lint_on PINCONNECTEMPTY */
+    .rd_we_i    (wb_we),
+    .rd_addr_i  (wb_waddr),
+    .rd_data_i  (wb_wdata)
+  );
+
+  // ID/EX
+  logic   id_ex_load;
+
+  assign id_ex_load = if_id_valid_q && !stall_front && !flush_front;
+
+  always_ff @(posedge clk_i) begin
+    if (rst_i) begin
+      id_ex_valid_q <= 1'b0;
+    end else begin
+      id_ex_valid_q <= id_ex_load;
+    end
+  end
+
+  always_ff @(posedge clk_i) begin
+    if (id_ex_load) id_ex_q <= id_ex_d;
+  end
+
+  // ---- EX -------------------------------------------------------------------------------
+
+  word_t    ex_rs1;
+  word_t    ex_rs2;
+  logic     ex_redirect;
+  ex_mem_t  ex_mem_d;
+
+  ex_stage u_ex_stage (
+    .valid_i    (id_ex_valid_q),
+    .id_ex_i    (id_ex_q),
+    .mem_fwd_i  (ex_mem_q.result),
+    .wb_fwd_i   (wb_wdata),
+    .rs1_o      (ex_rs1),
+    .rs2_o      (ex_rs2),
+    .redirect_o (ex_redirect),
+    .target_o   (ex_target),
+    .ex_mem_o   (ex_mem_d)
+  );
+
+`ifndef RISCV_FORMAL
+  // The forwarded operands feed RVFI, and from P2.3 the xu operand bus.
+  logic unused_ex_operands;
+  assign unused_ex_operands = ^{ex_rs1, ex_rs2};
+`endif
+
+  // EX/MEM
+  logic ex_mem_load;
+
+  assign ex_mem_load = id_ex_valid_q && !flush_ex;
+
+  always_ff @(posedge clk_i) begin
+    if (rst_i) begin
+      ex_mem_valid_q <= 1'b0;
+    end else begin
+      ex_mem_valid_q <= ex_mem_load;
+    end
+  end
+
+  always_ff @(posedge clk_i) begin
+    if (ex_mem_load) ex_mem_q <= ex_mem_d;
+  end
+
+  // ---- MEM ------------------------------------------------------------------------------
+
+  mem_wb_t mem_wb_d;
+  logic    mem_trap;
+
+  mem_stage u_mem_stage (
+    .valid_i      (ex_mem_valid_q),
+    .ex_mem_i     (ex_mem_q),
+    .dmem_req_o   (dmem_req_o),
+    .dmem_we_o    (dmem_we_o),
+    .dmem_be_o    (dmem_be_o),
+    .dmem_addr_o  (dmem_addr_o),
+    .dmem_wdata_o (dmem_wdata_o),
+    .trap_o       (mem_trap),
+    .trap_cause_o (trap_cause_o),
+    .trap_pc_o    (trap_pc_o),
+    .trap_tval_o  (trap_tval_o),
+    .mem_wb_o     (mem_wb_d)
+  );
+
+  assign trap_o = mem_trap;
+
+  // MEM/WB
+  logic    mem_wb_load;
+  logic    mem_wb_valid_q;
+  mem_wb_t mem_wb_q;
+
+  assign mem_wb_load = ex_mem_valid_q;
+
+  always_ff @(posedge clk_i) begin
+    if (rst_i) begin
+      mem_wb_valid_q <= 1'b0;
+    end else begin
+      mem_wb_valid_q <= mem_wb_load;
+    end
+  end
+
+  always_ff @(posedge clk_i) begin
+    if (mem_wb_load) mem_wb_q <= mem_wb_d;
+  end
+
+  // ---- WB -------------------------------------------------------------------------------
+
+  wb_stage u_wb_stage (
+    .valid_i      (mem_wb_valid_q),
+    .mem_wb_i     (mem_wb_q),
+    .dmem_rdata_i (dmem_rdata_i),
+    .we_o         (wb_we),
+    .waddr_o      (wb_waddr),
+    .wdata_o      (wb_wdata)
+  );
+
+  // ---- Hazards --------------------------------------------------------------------------
+
+  hazard_unit u_hazard_unit (
+    .id_valid_i    (if_id_valid_q),
+    .id_rs1_i      (id_rs1),
+    .id_rs2_i      (id_rs2),
+    .id_rs1_used_i (id_rs1_used),
+    .id_rs2_used_i (id_rs2_used),
+    .ex_valid_i    (id_ex_valid_q),
+    .ex_mem_read_i (id_ex_q.mem_read),
+    .ex_rd_we_i    (id_ex_q.rd_we),
+    .ex_rd_i       (id_ex_q.rd),
+    .ex_redirect_i (ex_redirect),
+    .mem_trap_i    (mem_trap),
+    .pc_sel_o      (pc_sel),
+    .stall_front_o (stall_front),
+    .flush_front_o (flush_front),
+    .flush_ex_o    (flush_ex)
+  );
+
+  // ---- RVFI -----------------------------------------------------------------------------
+
+`ifdef RISCV_FORMAL
+  // An instruction that traps in ID reads no register; others report the
+  // sources the decoder marks as used.
+  reg_addr_t rvfi_id_rs1;
+  reg_addr_t rvfi_id_rs2;
+
+  assign rvfi_id_rs1 = (id_rs1_used && !id_ex_d.exc.valid) ? id_rs1 : '0;
+  assign rvfi_id_rs2 = (id_rs2_used && !id_ex_d.exc.valid) ? id_rs2 : '0;
+
+  core_rvfi u_core_rvfi (
+    .clk_i            (clk_i),
+    .rst_i            (rst_i),
+    .id_ex_load_i     (id_ex_load),
+    .id_inst_i        (imem_rdata_i),
+    .id_rs1_addr_i    (rvfi_id_rs1),
+    .id_rs2_addr_i    (rvfi_id_rs2),
+    .ex_mem_load_i    (ex_mem_load),
+    .ex_rs1_rdata_i   (ex_rs1),
+    .ex_rs2_rdata_i   (ex_rs2),
+    .ex_redirect_i    (ex_redirect),
+    .ex_target_i      (ex_target),
+    .mem_wb_load_i    (mem_wb_load),
+    .mem_pc_i         (ex_mem_q.pc),
+    .mem_trap_i       (mem_trap),
+    .trap_vector_i    (trap_vector_i),
+    .dmem_req_i       (dmem_req_o),
+    .dmem_we_i        (dmem_we_o),
+    .dmem_be_i        (dmem_be_o),
+    .dmem_addr_i      (dmem_addr_o),
+    .dmem_wdata_i     (dmem_wdata_o),
+    .wb_valid_i       (mem_wb_valid_q),
+    .wb_rd_addr_i     (wb_we ? wb_waddr : '0),
+    .wb_rd_wdata_i    (wb_wdata),
+    .dmem_rdata_i     (dmem_rdata_i),
+    .rvfi_valid_o     (rvfi_valid_o),
+    .rvfi_order_o     (rvfi_order_o),
+    .rvfi_insn_o      (rvfi_insn_o),
+    .rvfi_trap_o      (rvfi_trap_o),
+    .rvfi_halt_o      (rvfi_halt_o),
+    .rvfi_intr_o      (rvfi_intr_o),
+    .rvfi_mode_o      (rvfi_mode_o),
+    .rvfi_ixl_o       (rvfi_ixl_o),
+    .rvfi_rs1_addr_o  (rvfi_rs1_addr_o),
+    .rvfi_rs2_addr_o  (rvfi_rs2_addr_o),
+    .rvfi_rs1_rdata_o (rvfi_rs1_rdata_o),
+    .rvfi_rs2_rdata_o (rvfi_rs2_rdata_o),
+    .rvfi_rd_addr_o   (rvfi_rd_addr_o),
+    .rvfi_rd_wdata_o  (rvfi_rd_wdata_o),
+    .rvfi_pc_rdata_o  (rvfi_pc_rdata_o),
+    .rvfi_pc_wdata_o  (rvfi_pc_wdata_o),
+    .rvfi_mem_addr_o  (rvfi_mem_addr_o),
+    .rvfi_mem_rmask_o (rvfi_mem_rmask_o),
+    .rvfi_mem_wmask_o (rvfi_mem_wmask_o),
+    .rvfi_mem_rdata_o (rvfi_mem_rdata_o),
+    .rvfi_mem_wdata_o (rvfi_mem_wdata_o)
+  );
+`endif
+
+endmodule
+
+`default_nettype wire

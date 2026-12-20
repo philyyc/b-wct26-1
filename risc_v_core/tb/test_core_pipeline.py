@@ -12,9 +12,10 @@ The pipeline is tested on its own, with no CSR, trap or multi-cycle unit:
     after forwarding (rs1/rs2_rdata), results, next PC, memory accesses and
     traps. Every trap_o pulse is checked against the ISS (cause, PC, mtval).
   - Timing is checked exactly: the number of cycles between two retirements
-    must be 1, plus 1 for a load-use dependency, 3 after a taken branch or
-    jump (2 bubbles), and 4 after a trap (3 bubbles). An unnecessary stall or
-    a missing one fails the test.
+    must be 1; 3 for a reader right after a load and 2 for a reader one
+    instruction later (load data reaches readers through the register file,
+    AD10); 3 after a taken branch or jump (2 bubbles); 4 after a trap (3
+    bubbles). An unnecessary stall or a missing one fails the test.
   - Every fetch address is 4-byte aligned, also on a squashed (wrong) path.
   - At the end, the data memory seen by the core equals the ISS's.
 
@@ -62,6 +63,7 @@ class Harness:
         self.retired: list[Retire] = []
         self.cycle = 0
         self.last_retire_cycle: int | None = None
+        self.gaps: list[int | None] = []
         self.stats: Counter = Counter()
 
     def vector(self, trap_pc: int) -> int:
@@ -152,24 +154,41 @@ class Harness:
         return exp.insn == HALT_WORD
 
     def check_timing(self, exp: Retire, where: str) -> None:
-        if self.last_retire_cycle is not None:
+        """Check the cycles since the previous retirement against the pipeline's timing.
+
+        Load data is never forwarded (AD10): a reader waits in ID until the
+        load is in WB. Right after the load that is 2 bubbles; with one
+        instruction in between, 1 bubble, unless that instruction stalled
+        itself (the load is then already in WB) or overwrote the register
+        (its value is forwarded instead).
+        """
+        gap = None if self.last_retire_cycle is None else self.cycle - self.last_retire_cycle
+        if gap is not None:
             prev = self.retired[-1]
-            gap = self.cycle - self.last_retire_cycle
+            prev2 = self.retired[-2] if len(self.retired) >= 2 else None
             regs, exact = reads_for_stall(exp.insn)
+            near = prev.load_rd                                   # load right before
+            far = 0                                               # load two before
+            if prev2 is not None and prev2.load_rd and self.gaps[-1] == 1 \
+                    and prev.rd_addr != prev2.load_rd:
+                far = prev2.load_rd
             if prev.trap:
                 allowed, kind = {4}, "trap"
             elif prev.redirect:
                 allowed, kind = {3}, "taken"
-            elif prev.load_rd and prev.load_rd in regs:
-                allowed, kind = {2}, "load_use"
-            elif prev.load_rd and not exact:
-                allowed, kind = {1, 2}, "load_then_illegal"
+            elif not exact and (near or far):
+                allowed, kind = ({1, 2, 3} if near else {1, 2}), "load_then_illegal"
+            elif near and near in regs:
+                allowed, kind = {3}, "load_use_1"
+            elif far and far in regs:
+                allowed, kind = {2}, "load_use_2"
             else:
                 allowed, kind = {1}, "seq"
             self.stats[kind] += 1
             assert gap in allowed, (
                 f"{where}: {gap} cycles after the previous retirement ({prev.name} at "
                 f"{prev.pc_rdata:#010x}), expected {sorted(allowed)} ({kind})")
+        self.gaps.append(gap)
         self.last_retire_cycle = self.cycle
 
     def check_memory(self) -> None:
@@ -258,7 +277,7 @@ async def forwarding(dut):
 
 @cocotb.test()
 async def load_use(dut):
-    """A load followed by a dependent instruction stalls exactly one cycle; otherwise no stall."""
+    """Load data reaches readers through the register file (AD10): exact stalls for every case."""
     rng = random.Random(cocotb.RANDOM_SEED)
     a = Asm()
     init_regs(a, rng, range(1, 31))
@@ -266,20 +285,20 @@ async def load_use(dut):
     for name in ("lw", "lh", "lhu", "lb", "lbu"):
         off = {"lw": 4, "lh": 6, "lhu": 2, "lb": 3, "lbu": 1}[name]
         a.load(name, 5, DATA_REG, off)
-        a.r("add", 6, 5, 1)       # rs1 depends: stall
+        a.r("add", 6, 5, 1)       # rs1 depends: 2 bubbles
         a.load(name, 5, DATA_REG, off)
-        a.r("add", 6, 1, 5)       # rs2 depends: stall
+        a.r("add", 6, 1, 5)       # rs2 depends: 2 bubbles
         a.load(name, 5, DATA_REG, off)
         a.nop()
-        a.r("add", 6, 5, 5)       # distance 2: no stall (forwarded from WB)
+        a.r("add", 6, 5, 5)       # one instruction between: 1 bubble
     a.load("lw", 5, DATA_REG, 0)
-    a.store("sw", 5, DATA_REG, 16)   # store data depends: stall
+    a.store("sw", 5, DATA_REG, 16)   # store data depends: 2 bubbles
     a.li(21, DATA_BASE + 64)
     a.store("sw", 21, DATA_REG, 40)
     a.load("lw", 22, DATA_REG, 40)
-    a.load("lw", 23, 22, 0)          # address depends on the load: stall
+    a.load("lw", 23, 22, 0)          # address depends on the load: 2 bubbles
     a.load("lw", 7, DATA_REG, 0)
-    a.i("andi", 7, 7, 0x7FC)         # ALU depends: stall
+    a.i("andi", 7, 7, 0x7FC)         # ALU depends: 2 bubbles
     a.r("add", 7, 7, DATA_REG)
     a.load("lw", 10, 7, 0)           # address from an ALU result: no stall
     a.load("lw", 0, DATA_REG, 0)     # load to x0: never stalls
@@ -287,15 +306,25 @@ async def load_use(dut):
     a.load("lw", 14, DATA_REG, 0)
     a.lui(15, 14 << 15)              # LUI's immediate bits look like rs1 = x14: no stall
     a.load("lw", 17, DATA_REG, 24)
-    a.branch("beq", 17, 17, "next")  # branch on a loaded value: stall, then taken
+    a.branch("beq", 17, 17, "next")  # branch on a loaded value: 2 bubbles, then taken
     a.nop()
     a.label("next")
     a.load("lw", 18, DATA_REG, 28)
     a.load("lw", 19, DATA_REG, 32)   # back-to-back independent loads: no stall
-    a.r("add", 20, 18, 19)           # x19 is a load in EX: stall (x18 from WB)
+    a.r("add", 20, 18, 19)           # x19 right before: 2 bubbles (x18 then from the register file)
+    a.load("lw", 24, DATA_REG, 36)
+    a.addi(24, 0, 5)                 # overwrites x24 ...
+    a.r("add", 25, 24, 24)           # ... so its value is forwarded: no stall
+    a.load("lw", 26, DATA_REG, 40)
+    a.r("add", 27, 26, 26)           # 2 bubbles
+    a.r("add", 28, 26, 27)           # the load is already in WB: no stall
+    a.load("lw", 29, DATA_REG, 44)
+    a.nop()
+    a.nop()
+    a.r("add", 30, 29, 29)           # two instructions between: no stall
     a.halt()
     h = await run_program(dut, a.assemble())
-    assert h.stats["load_use"] == 15, f"expected 15 load-use stalls: {h.stats}"
+    assert (h.stats["load_use_1"], h.stats["load_use_2"]) == (16, 5), f"load-use stalls: {h.stats}"
 
 
 @cocotb.test()
@@ -495,7 +524,7 @@ async def random_programs(dut):
         dist.update(forwarding_distances(h.retired))
         causes.update(r.cause for r in h.retired if r.trap)
     dut._log.info(f"gaps: {dict(totals)}; forwarding distances: {dict(dist)}; traps: {dict(causes)}")
-    for kind in ("seq", "taken", "load_use", "trap"):
+    for kind in ("seq", "taken", "load_use_1", "load_use_2", "trap"):
         assert totals[kind] > 100, f"too few '{kind}' cases: {totals}"
     assert all(dist[d] > 250 for d in (1, 2, 3)), f"forwarding distances: {dist}"
     assert set(causes) >= {0, 2, 3, 4, 6, 11}, f"exception causes: {causes}"

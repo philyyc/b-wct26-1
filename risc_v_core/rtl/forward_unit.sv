@@ -5,8 +5,8 @@
 // cycle after the instruction moves to EX:
 //   FWD_MEM  the instruction now in EX writes the register: it will be in MEM,
 //            and its EX result is forwarded;
-//   FWD_WB   else the instruction now in MEM writes it: it will be in WB, and
-//            its write-back value (ALU result or load data) is forwarded;
+//   FWD_WB   else the instruction now in MEM writes it and is not a load: it
+//            will be in WB, and its ALU result is forwarded;
 //   FWD_ID   else the value read from the register file in ID is current
 //            (results three or more instructions older are already written,
 //            or are written this cycle and returned by the write-first bypass).
@@ -20,10 +20,12 @@
 // and the select is computed again in the cycle it enters.
 //
 // Contract:
-//   - ex_we_i and mem_we_i are the stage's valid bit and its rd_we. rd_we is
-//     never set for rd = x0 (decoder), so x0 is never forwarded.
-//   - A load now in EX has no data when the consumer reaches EX; hazard_unit
-//     stalls the consumer instead, so when it enters EX the load is in WB.
+//   - ex_we_i is the stage's valid bit and its rd_we; mem_we_i also excludes
+//     loads. rd_we is never set for rd = x0 (decoder), so x0 is never
+//     forwarded.
+//   - Load data is never forwarded (AD10). hazard_unit holds a reader of a
+//     load's destination in ID until the load is in WB, where the register
+//     file's write-first bypass returns the data, so FWD_ID is then correct.
 //     core_pipeline_formal (P2) proves the forwarded values correct.
 //   - The select does not look at whether a source is used: an unused operand
 //     is ignored downstream.
@@ -41,7 +43,7 @@ module forward_unit
   input  logic      ex_we_i,
   input  reg_addr_t ex_rd_i,
 
-  // Destination of the instruction in MEM
+  // Destination of the instruction in MEM (we: valid, writes rd, not a load)
   input  logic      mem_we_i,
   input  reg_addr_t mem_rd_i,
 

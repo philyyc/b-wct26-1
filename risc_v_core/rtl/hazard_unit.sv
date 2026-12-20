@@ -9,10 +9,16 @@
 //   2. Redirect from EX (ex_redirect_i): a taken branch or jump without an
 //      exception. It goes on to MEM, the two younger instructions in IF and ID
 //      are squashed, and fetch restarts at the target (2-cycle penalty).
-//   3. Load-use stall: the instruction in ID reads the destination of a load
-//      in EX. IF and ID hold for one cycle and a bubble enters EX. The next
-//      cycle the load is in MEM and its data reaches EX through the WB
-//      forwarding path one cycle later, so one bubble is enough.
+//   3. Load-use stall: the instruction in ID reads a register whose newest
+//      value comes from a load still in EX or MEM. IF and ID hold and a
+//      bubble enters EX, until the load reaches WB; the instruction then reads
+//      the load data in ID through the register file's write-first bypass.
+//      A dependent instruction right after the load waits 2 cycles, one with
+//      an instruction in between waits 1 (architecture decision AD10: load
+//      data is never forwarded to EX, which keeps the BRAM output, load
+//      alignment and the ALU out of one cycle, timing rule T1).
+//      A load in MEM does not stall a reader if the instruction in EX also
+//      writes that register: that newer value is forwarded from MEM.
 //
 // A load in EX cannot redirect, so events 2 and 3 never coincide. When 1 and
 // 3 coincide, the flush wins: the stalled instructions are squashed anyway.
@@ -47,6 +53,10 @@ module hazard_unit
   input  logic      ex_redirect_i,   // taken branch or jump, no exception
 
   // Instruction in MEM
+  input  logic      mem_valid_i,
+  input  logic      mem_mem_read_i,
+  input  logic      mem_rd_we_i,
+  input  reg_addr_t mem_rd_i,
   input  logic      mem_trap_i,      // valid and has an exception
 
   output pc_sel_e   pc_sel_o,
@@ -55,14 +65,25 @@ module hazard_unit
   output logic      flush_ex_o
 );
 
+  logic ex_writes;
   logic load_in_ex;
+  logic load_in_mem;
   logic load_use;
 
   // rd_we is clear for rd = x0, so a load to x0 never stalls.
-  assign load_in_ex = ex_valid_i && ex_mem_read_i && ex_rd_we_i;
-  assign load_use   = load_in_ex && id_valid_i &&
-                      ((id_rs1_used_i && id_rs1_i == ex_rd_i) ||
-                       (id_rs2_used_i && id_rs2_i == ex_rd_i));
+  assign ex_writes   = ex_valid_i && ex_rd_we_i;
+  assign load_in_ex  = ex_writes && ex_mem_read_i;
+  assign load_in_mem = mem_valid_i && mem_rd_we_i && mem_mem_read_i;
+
+  // The newest value of rs is load data not yet in WB.
+  function automatic logic waits_for_load(reg_addr_t rs);
+    if (ex_writes && ex_rd_i == rs) return load_in_ex;
+    return load_in_mem && mem_rd_i == rs;
+  endfunction
+
+  assign load_use = id_valid_i &&
+                    ((id_rs1_used_i && waits_for_load(id_rs1_i)) ||
+                     (id_rs2_used_i && waits_for_load(id_rs2_i)));
 
   always_comb begin
     if (mem_trap_i) begin

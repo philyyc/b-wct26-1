@@ -16,10 +16,14 @@
 //
 // Timing:
 //   - One instruction per cycle when there is no hazard.
-//   - Forwarding from MEM and WB to both EX operands; results three or more
-//     instructions older come from the register file (write-first).
-//   - Load-use: one bubble. Taken branch or jump: two bubbles (resolved in EX,
-//     static not-taken prediction). Trap: three bubbles (taken in MEM).
+//   - Forwarding of ALU results from MEM and WB to both EX operands; results
+//     three or more instructions older, and all load data, come from the
+//     register file (write-first).
+//   - Load-use: two bubbles for a reader right after the load, one with an
+//     instruction in between (AD10: load data reaches readers through the
+//     register file in ID, not through EX forwarding). Taken branch or jump:
+//     two bubbles (resolved in EX, static not-taken prediction). Trap: three
+//     bubbles (taken in MEM).
 //
 // Memory ports (BRAM, no wait states, plan A2):
 //   imem  read: rdata is the word at the address of the last cycle with
@@ -150,14 +154,18 @@ module core_pipeline
   logic      id_rs2_used;
   id_ex_t    id_ex_d;
   logic      ex_we;
-  logic      mem_we;
+  logic      mem_fwd_we;
   logic      id_ex_valid_q;
   id_ex_t    id_ex_q;
   logic      ex_mem_valid_q;
   ex_mem_t   ex_mem_q;
 
-  assign ex_we  = id_ex_valid_q && id_ex_q.rd_we;
-  assign mem_we = ex_mem_valid_q && ex_mem_q.rd_we;
+  logic      mem_wb_valid_q;
+  mem_wb_t   mem_wb_q;
+
+  // Forwarding sources (forward_unit): load data is never forwarded (AD10).
+  assign ex_we      = id_ex_valid_q && id_ex_q.rd_we;
+  assign mem_fwd_we = ex_mem_valid_q && ex_mem_q.rd_we && !ex_mem_q.mem_read;
 
   id_stage u_id_stage (
     .pc_i       (if_id_pc_q),
@@ -168,7 +176,7 @@ module core_pipeline
     .rs2_val_i  (id_rs2_val),
     .ex_we_i    (ex_we),
     .ex_rd_i    (id_ex_q.rd),
-    .mem_we_i   (mem_we),
+    .mem_we_i   (mem_fwd_we),
     .mem_rd_i   (ex_mem_q.rd),
     .rs1_used_o (id_rs1_used),
     .rs2_used_o (id_rs2_used),
@@ -224,7 +232,7 @@ module core_pipeline
     .valid_i    (id_ex_valid_q),
     .id_ex_i    (id_ex_q),
     .mem_fwd_i  (ex_mem_q.result),
-    .wb_fwd_i   (wb_wdata),
+    .wb_fwd_i   (mem_wb_q.result),
     .rs1_o      (ex_rs1),
     .rs2_o      (ex_rs2),
     .redirect_o (ex_redirect),
@@ -279,8 +287,6 @@ module core_pipeline
 
   // MEM/WB
   logic    mem_wb_load;
-  logic    mem_wb_valid_q;
-  mem_wb_t mem_wb_q;
 
   assign mem_wb_load = ex_mem_valid_q;
 
@@ -310,21 +316,25 @@ module core_pipeline
   // ---- Hazards --------------------------------------------------------------------------
 
   hazard_unit u_hazard_unit (
-    .id_valid_i    (if_id_valid_q),
-    .id_rs1_i      (id_rs1),
-    .id_rs2_i      (id_rs2),
-    .id_rs1_used_i (id_rs1_used),
-    .id_rs2_used_i (id_rs2_used),
-    .ex_valid_i    (id_ex_valid_q),
-    .ex_mem_read_i (id_ex_q.mem_read),
-    .ex_rd_we_i    (id_ex_q.rd_we),
-    .ex_rd_i       (id_ex_q.rd),
-    .ex_redirect_i (ex_redirect),
-    .mem_trap_i    (mem_trap),
-    .pc_sel_o      (pc_sel),
-    .stall_front_o (stall_front),
-    .flush_front_o (flush_front),
-    .flush_ex_o    (flush_ex)
+    .id_valid_i     (if_id_valid_q),
+    .id_rs1_i       (id_rs1),
+    .id_rs2_i       (id_rs2),
+    .id_rs1_used_i  (id_rs1_used),
+    .id_rs2_used_i  (id_rs2_used),
+    .ex_valid_i     (id_ex_valid_q),
+    .ex_mem_read_i  (id_ex_q.mem_read),
+    .ex_rd_we_i     (id_ex_q.rd_we),
+    .ex_rd_i        (id_ex_q.rd),
+    .ex_redirect_i  (ex_redirect),
+    .mem_valid_i    (ex_mem_valid_q),
+    .mem_mem_read_i (ex_mem_q.mem_read),
+    .mem_rd_we_i    (ex_mem_q.rd_we),
+    .mem_rd_i       (ex_mem_q.rd),
+    .mem_trap_i     (mem_trap),
+    .pc_sel_o       (pc_sel),
+    .stall_front_o  (stall_front),
+    .flush_front_o  (flush_front),
+    .flush_ex_o     (flush_ex)
   );
 
   // ---- RVFI -----------------------------------------------------------------------------

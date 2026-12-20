@@ -24,7 +24,7 @@ The Makefiles put the repository's `.venv` first on `PATH` themselves, so `make`
 | `make sim` | Each block's cocotb tests on Verilator, through pytest | `build/sim/<top>/` (Verilator build, `results.xml`, `dump.vcd` with `WAVES=1`), `build/sim/junit.xml` |
 | `make formal` | Each block's SymbiYosys jobs (`formal/*.sby`) | `build/formal/<job>_<task>/` (logs, counterexample and cover traces) |
 | `make synth` | Yosys generic synthesis of each block's top through yosys-slang, with `check -assert` | `build/synth/<top>_stat.txt` (cell counts), `build/synth/<top>.log` |
-| `make timing` | ECP5 timing proxy (architecture spec §9): Yosys `synth_ecp5` and `nextpnr-ecp5` out of context on each block's timing wrappers, then [`mk/timing_report.py`](../mk/timing_report.py) prints Fmax, logic used and the critical path, and fails if Fmax is below `TIMING_MHZ` (75 by default). Not part of `make all` or CI yet | `build/timing/<top>_report.json`, `<top>.pnr.log`, `<top>.synth.log` |
+| `make timing` | ECP5 timing proxy (architecture spec §9): Yosys `synth_ecp5` and `nextpnr-ecp5` out of context on each block's timing wrappers, then [`mk/timing_report.py`](../mk/timing_report.py) prints Fmax, logic used and the critical path, and fails if Fmax is below `TIMING_MHZ` (75 by default). Run in CI; not part of `make all` | `build/timing/<top>_report.json`, `<top>.pnr.log`, `<top>.synth.log` |
 | `make all` | `model lint sim formal synth` | |
 | `make sw` | Builds each program in `software/tests/<name>/` for Spike | `software/build/<name>.elf`, `<name>.dump` (disassembly) |
 | `make sw-run` | `sw`, then runs each program on Spike. A non-zero exit status fails | |
@@ -165,9 +165,9 @@ The engine is `smtbmc yices`. z3, Boolector and Bitwuzla are also installed for 
 |---|---|
 | Tools | OSS CAD Suite `2026-12-13` (Linux x64), cached between runs by `actions/cache`, and sv2v `v0.0.13`. The same versions as [setup.md](setup.md) |
 | Python | Python 3.12 from `actions/setup-python`, then `.venv` from `requirements.txt`, the same layout as a local checkout |
-| Checks | `make check-env`, `make model`, `make lint`, `make sim`, `make formal`, `make synth` |
+| Checks | `make check-env`, `make model`, `make lint`, `make sim`, `make formal`, `make synth`, `make timing` |
 | Report | `make compat`. Its tables (subset and tool issues) are added to the run's summary page |
-| Artifacts | model, cocotb and JUnit results, formal logs and traces, synthesis reports and compatibility logs, kept for 14 days, uploaded even when a step fails |
+| Artifacts | model, cocotb and JUnit results, formal logs and traces, synthesis and timing reports and compatibility logs, kept for 14 days, uploaded even when a step fails |
 
 Runs of the same branch cancel older ones still in progress. The job has read-only access to the repository.
 

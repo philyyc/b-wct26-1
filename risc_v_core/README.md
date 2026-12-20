@@ -53,9 +53,9 @@ The pipeline module can be simulated and proved with no CSR, trap or multi-cycle
 | `trap_vector_i` | Next fetch address when `trap_o` is high (`mtvec`, 4-byte aligned) |
 | `rvfi_*_o` | RVFI, one retirement channel, only with `RISCV_FORMAL` ([architecture spec §5.6](../doc/architecture_spec.md#56-rvfi)) |
 
-**Timing.** One instruction per cycle without hazards. Load-use: 1 bubble. Taken branch or jump: 2 bubbles (resolved in EX, static not-taken). Trap: 3 bubbles (taken in MEM). These are checked exactly in simulation and bounded formally (P7).
+**Timing.** One instruction per cycle without hazards. Load-use: 2 bubbles for a reader right after the load, 1 with one instruction in between (load data is not forwarded, AD10). Taken branch or jump: 2 bubbles (resolved in EX, static not-taken). Trap: 3 bubbles (taken in MEM). These are checked exactly in simulation and bounded formally (P7).
 
-**Design decisions (proposed, to confirm).**
+**Design decisions (confirmed 2026-12-20).**
 
 | # | Decision | Why |
 |---|---|---|
@@ -66,7 +66,7 @@ The pipeline module can be simulated and proved with no CSR, trap or multi-cycle
 | PD5 | The forwarding select is computed in ID and registered in ID/EX | Timing rule T6 (selects of wide muxes from registers). It removes the rd/rs comparators from in front of the EX muxes; results are unchanged |
 | PD6 | RVFI comes from a shadow tracker (`core_rvfi`) loaded with the pipeline's own stage enables | A normal build carries none of the RVFI state, and the pipeline registers hold only what the hardware needs |
 
-**Timing proxy result (ECP5, `make timing`).** 67.8 MHz with seed 1 (66–69 MHz over three seeds) against the 75 MHz proxy target (AD6, proposed). About 2650 LUT4 and 710 flip-flops in the wrapper. The critical path is a load result forwarded from WB: BRAM output, load alignment, forwarding mux, ALU carry chain, result mux, EX/MEM register, which is deeper than timing rule T1 allows. The same design with load data taken off the WB forwarding path reaches 81–82 MHz. The choice between the 1-cycle load-use penalty of [architecture spec §5.1](../doc/architecture_spec.md#51-pipeline) and a faster clock is open (see the execution plan, P2.2).
+**Timing proxy result (ECP5, `make timing`).** 83.0 MHz with seed 1 (81–84 MHz over three seeds) against the 75 MHz proxy target (AD6, proposed). About 2100 LUT4 and 710 flip-flops in the wrapper. The first version forwarded load data from WB (1-bubble load-use) and reached only 66–69 MHz: BRAM output, load alignment, forwarding mux, ALU carry chain and result mux made one path deeper than timing rule T1 allows. Load data now reaches readers only through the register file ([architecture spec AD10](../doc/architecture_spec.md#12-architecture-decisions)), and `forward_unit` forwards ALU results only.
 
 ## Decode decisions
 
@@ -95,8 +95,8 @@ COCOTB_TEST_FILTER=random_programs make -C risc_v_core sim    # pipeline random 
 | `test_regfile_3r1w.py` | Write/read of every register, x0, same-cycle bypass on each port, 20 000 random cycles |
 | `decoder_formal.sv` | For every 32-bit word and `frm`: illegal ⇒ no effect, x0 never written, one instruction class at most, `Xtrig` requests meet interface rule C4, integer xu ops well formed, compressed words illegal, result source matches class, `rs2_used` only where rs2 is a source |
 | `regfile_3r1w_formal.sv` | x0 reads 0 and every register reads back its last write (with bypass), proved by induction from an arbitrary initial state |
-| `test_core_pipeline.py` | Lock-step against [`rv32_iss.py`](tb/rv32_iss.py) on every RVFI field of every retirement (operand values after forwarding, results, next PC, memory accesses, traps), the trap port on every trap, the exact cycle gap between retirements (1, +1 for load-use, 3 after a taken transfer, 4 after a trap), aligned fetch addresses, and the final data memory. Directed tests: forwarding at distances 1–3 on each operand, load-use for every load size and every consumer kind, every branch condition taken and not taken, JAL/JALR, back-to-back transfers, a loop, every exception, a fixed trap vector with `rvfi_intr`. 60 random programs of 400 instructions with every instruction class, including illegal and not-yet-supported words, misaligned accesses and targets (about 22 000 retirements, 2 400 taken transfers, 1 200 traps, 220 load-use stalls per run) |
-| `core_pipeline_formal.sv` | BMC from reset to depth 16 for any instruction stream (P1–P8): pc continuity across stalls and flushes, register values read equal the last value written (symbolic register, so forwarding and stalls for every register), fetched words reach retirement unchanged, trap port and vector, memory accesses only from committing instructions, bounded retirement gaps, aligned fetches. Cover: load-use, taken transfer, trap, store, forwarding at distances 1 and 2 |
+| `test_core_pipeline.py` | Lock-step against [`rv32_iss.py`](tb/rv32_iss.py) on every RVFI field of every retirement (operand values after forwarding, results, next PC, memory accesses, traps), the trap port on every trap, the exact cycle gap between retirements (1; 3 for a reader right after a load, 2 one instruction later; 3 after a taken transfer; 4 after a trap), aligned fetch addresses, and the final data memory. Directed tests: forwarding at distances 1–3 on each operand, load-use for every load size and every consumer kind, at distances 1 and 2, with the stall cancelled by an overwrite in between, every branch condition taken and not taken, JAL/JALR, back-to-back transfers, a loop, every exception, a fixed trap vector with `rvfi_intr`. 60 random programs of 400 instructions with every instruction class, including illegal and not-yet-supported words, misaligned accesses and targets (about 22 000 retirements, 2 400 taken transfers, 1 200 traps, 200 two-bubble and 145 one-bubble load-use stalls per run) |
+| `core_pipeline_formal.sv` | BMC from reset to depth 16 for any instruction stream (P1–P8): pc continuity across stalls and flushes, register values read equal the last value written (symbolic register, so forwarding and stalls for every register), fetched words reach retirement unchanged, trap port and vector, memory accesses only from committing instructions, bounded retirement gaps, aligned fetches. Cover: load-use at distances 1 and 2, taken transfer, trap, store, forwarding at distances 1 and 2 |
 
 ### Mutation checks
 
@@ -117,13 +117,15 @@ Each check below planted a bug by hand and confirmed that the named check fails 
 
 Writing to the x0 storage word is an equivalent mutant (reads of x0 are forced to 0), so no check can fail on it.
 
-Pipeline mutations (P2.2, 2026-12-20), each run against `test_core_pipeline.py`, and three of them also against `core_pipeline_formal` (BMC, depth 16):
+Pipeline mutations (P2.2, 2026-12-20, re-run after AD10), each run against `test_core_pipeline.py`, and four of them also against `core_pipeline_formal` (BMC, depth 16):
 
 | Mutation | Caught by |
 |---|---|
 | No load-use stall | `load_use`, `random_programs`, formal P2 |
+| No stall for a load in MEM (distance 2 reads stale data) | `load_use`, `random_programs`, formal P2 |
+| Stall for a load in MEM even when EX overwrites the register (an unnecessary stall) | `load_use`, `random_programs` (cycle-exact timing check) |
 | Forwarding priority swapped (WB before MEM) | `forwarding`, `load_use`, `random_programs`, formal P2 |
-| No forwarding from WB | `forwarding`, `load_use`, `branches_and_jumps`, `random_programs` |
+| No forwarding from WB | `forwarding`, `branches_and_jumps`, `random_programs` |
 | A redirect does not squash the instruction in IF | `branches_and_jumps`, `load_use`, `traps`, `random_programs` |
 | A trap does not squash the instruction in EX | `traps`, `trap_handler_vector`, `random_programs` |
 | A store that traps still writes memory | `traps`, `random_programs` |

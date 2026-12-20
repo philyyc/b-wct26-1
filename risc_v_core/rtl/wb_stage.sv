@@ -3,7 +3,9 @@
 // Drives the register-file write port. The value written to rd is the EX
 // result, or for a load the data memory's read data (returned this cycle),
 // shifted down from its byte lanes and sign- or zero-extended to 32 bits.
-// The same write is forwarded to EX (forward_unit, FWD_WB).
+// Load data reaches younger instructions only through the register file's
+// write-first bypass in ID, never through EX forwarding (AD10), so the load
+// alignment below is not on the path into the ALU.
 //
 // Accesses are aligned (misaligned ones trap in MEM), so a halfword sits at
 // offset 0 or 2 and a word at offset 0.

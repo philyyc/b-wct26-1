@@ -40,13 +40,14 @@
 //       So no squashed instruction ever reaches memory.
 //   P7  Liveness: the first instruction retires within 6 cycles of reset,
 //       and then one retires at least every 4 cycles (trap: 4, taken
-//       transfer: 3, load-use: 2).
+//       transfer: 3, reader right after a load: 3).
 //   P8  Every fetch address is 4-byte aligned, including fetches on a path
 //       that is later squashed (a misaligned jump target traps, it is never
 //       fetched).
 //
-// Cover: a load-use stall, a taken transfer, a trap, a store, a value read
-// from f_reg forwarded at distance 1 and 2, all within the depth.
+// Cover: a load-use stall right after the load (2 bubbles) and one
+// instruction later (1 bubble), a taken transfer, a trap, a store, a value
+// read from f_reg forwarded at distance 1 and 2, all within the depth.
 
 `default_nettype none
 
@@ -297,17 +298,20 @@ module core_pipeline_formal
 
   // ---- Cover ----------------------------------------------------------------------------
 
-  logic f_prev_load;
-  reg_addr_t f_prev_rd;
+  logic f_prev_load, f_prev2_load;
+  reg_addr_t f_prev_rd, f_prev2_rd;
   logic [1:0] f_since_write;  // retirements since f_reg was written (saturating)
 
   always @(posedge clk_i) begin
     if (rst_i) begin
       f_prev_load   <= 1'b0;
+      f_prev2_load  <= 1'b0;
       f_since_write <= 2'd3;
     end else if (rvfi_valid) begin
       f_prev_load   <= rvfi_mem_rmask != 4'b0000;
       f_prev_rd     <= rvfi_rd_addr;
+      f_prev2_load  <= f_prev_load;
+      f_prev2_rd    <= f_prev_rd;
       if (rvfi_rd_addr == f_reg) begin
         f_since_write <= 2'd0;
       end else if (f_since_write != 2'd3) begin
@@ -318,7 +322,9 @@ module core_pipeline_formal
 
   always @(posedge clk_i) begin
     if (f_past_valid && !rst_i && rvfi_valid) begin
-      cover (f_prev_load && f_rd1 && f_prev_rd == f_reg && f_gap == 4'd2);  // load-use
+      cover (f_prev_load && f_rd1 && f_prev_rd == f_reg && f_gap == 4'd3);  // load-use, 2 bubbles
+      cover (f_prev2_load && f_rd1 && f_prev2_rd == f_reg && f_since_write == 2'd1
+             && f_gap == 4'd2);                                           // load-use, 1 bubble
       cover (f_retired && f_gap == 4'd3);                                // after a taken transfer
       cover (rvfi_trap);
       cover (rvfi_mem_wmask != 4'b0000);

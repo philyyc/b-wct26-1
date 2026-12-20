@@ -1,4 +1,5 @@
-# Continuous integration (task P0.4): model tests, lint, simulation, formal and synthesis on every push.
+# Continuous integration (task P0.4): model tests, lint, simulation, formal, synthesis and the
+# ECP5 timing proxy on every push.
 # Runs the same make targets as a local checkout; see doc/build_system.md, "CI".
 # Tool versions are pinned to match doc/setup.md.
 
@@ -27,7 +28,7 @@ defaults:
 
 jobs:
   hdl:
-    name: model, lint, sim, formal, synth
+    name: model, lint, sim, formal, synth, timing
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -96,6 +97,9 @@ jobs:
       - name: Synthesize
         run: make synth
 
+      - name: Timing proxy (ECP5)
+        run: make timing
+
       - name: SystemVerilog subset and tool-issue report
         run: make compat | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -111,6 +115,8 @@ jobs:
             **/build/formal/*/logfile.txt
             **/build/formal/*/engine_*/trace*.vcd
             **/build/synth/*_stat.txt
+            **/build/timing/*_report.json
+            **/build/timing/*.pnr.log
             verification/sv_subset/build/*.log
             verification/tool_issues/build/*/logfile.txt
           if-no-files-found: ignore

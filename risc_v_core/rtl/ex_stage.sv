@@ -28,7 +28,7 @@ module ex_stage
 
   // Forwarded values
   input  word_t     mem_fwd_i,          // EX result of the instruction in MEM
-  input  word_t     wb_fwd_i,           // write-back value of the instruction in WB
+  input  word_t     wb_fwd_i,           // ALU result of the instruction in WB (never load data)
 
   output word_t     rs1_o,
   output word_t     rs2_o,

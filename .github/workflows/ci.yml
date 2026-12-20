@@ -96,7 +96,7 @@ jobs:
       - name: Synthesize
         run: make synth
 
-      - name: SystemVerilog subset report
+      - name: SystemVerilog subset and tool-issue report
         run: make compat | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload results
@@ -112,5 +112,6 @@ jobs:
             **/build/formal/*/engine_*/trace*.vcd
             **/build/synth/*_stat.txt
             verification/sv_subset/build/*.log
+            verification/tool_issues/build/*/logfile.txt
           if-no-files-found: ignore
           retention-days: 14

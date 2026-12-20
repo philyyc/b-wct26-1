@@ -28,7 +28,7 @@ The Makefiles put the repository's `.venv` first on `PATH` themselves, so `make`
 | `make sw` | Builds each program in `software/tests/<name>/` for Spike | `software/build/<name>.elf`, `<name>.dump` (disassembly) |
 | `make sw-run` | `sw`, then runs each program on Spike. A non-zero exit status fails | |
 | `make fpga` | FPGA build. No board is chosen until Gate G5, so it prints a notice and succeeds | |
-| `make compat` | The SystemVerilog subset suite through Verilator, yosys-slang and sv2v ([coding_style.md](coding_style.md#supported-subset)) | `verification/sv_subset/build/` (one log per case and tool) |
+| `make compat` | The SystemVerilog subset suite through Verilator, yosys-slang and sv2v ([coding_style.md](coding_style.md#supported-subset)), then the reproducers of known tool issues ([`verification/tool_issues/`](../verification/tool_issues/README.md)) | `verification/sv_subset/build/` (one log per case and tool), `verification/tool_issues/build/` |
 | `make check-env` | Lists tool versions. Fails if a tool needed by `make all` is missing | |
 | `make clean` | Deletes every `build/` folder | |
 
@@ -74,7 +74,7 @@ FORMAL_SRCS := formal/hello_stage_formal.sv
 include ../../mk/hdl.mk
 ```
 
-A block whose units are not yet instantiated under one top sets `TOPS` (and `FORMAL_TOPS`) to a list instead. Each module is then linted and synthesised on its own, with a cell report per module. [`risc_v_core/Makefile`](../risc_v_core/Makefile) does this for the P2.1 units until the pipeline top exists:
+A block whose units are not yet instantiated under one top sets `TOPS` (and `FORMAL_TOPS`) to a list instead. Each module is then linted and synthesised on its own, with a cell report per module. [`risc_v_core/Makefile`](../risc_v_core/Makefile) does this for the P2.1 units until the pipeline top exists (convention confirmed 2026-12-20):
 
 ```make
 TOPS        := decoder regfile_3r1w alu branch_unit
@@ -158,7 +158,7 @@ The engine is `smtbmc yices`. z3, Boolector and Bitwuzla are also installed for 
 | Tools | OSS CAD Suite `2026-12-13` (Linux x64), cached between runs by `actions/cache`, and sv2v `v0.0.13`. The same versions as [setup.md](setup.md) |
 | Python | Python 3.12 from `actions/setup-python`, then `.venv` from `requirements.txt`, the same layout as a local checkout |
 | Checks | `make check-env`, `make model`, `make lint`, `make sim`, `make formal`, `make synth` |
-| Report | `make compat`. Its table is added to the run's summary page |
+| Report | `make compat`. Its tables (subset and tool issues) are added to the run's summary page |
 | Artifacts | model, cocotb and JUnit results, formal logs and traces, synthesis reports and compatibility logs, kept for 14 days, uploaded even when a step fails |
 
 Runs of the same branch cancel older ones still in progress. The job has read-only access to the repository.

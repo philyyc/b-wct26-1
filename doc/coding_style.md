@@ -162,7 +162,7 @@ These are the same rules as AMBA AXI. They are checked formally in [`hello_stage
   always @(posedge clk_i) f_past_valid <= 1'b1;   // plain always, not always_ff
   ```
 - Assume reset in the first cycle (`if (!f_past_valid) assume (rst_i);`), and assume only what the environment really guarantees (e.g. the input handshake rules).
-- For a symbolic constant (for example "an arbitrary register" in a register-file proof), make it a harness input and assume it never changes: `if (f_past_valid) assume (f_sel == $past(f_sel));`. Do not use the `(* anyconst *)` attribute: yosys-slang ignores it, and the signal becomes a separate unconstrained value at each use ([`regfile_3r1w_formal.sv`](../risc_v_core/formal/regfile_3r1w_formal.sv)).
+- For a symbolic constant (for example "an arbitrary register" in a register-file proof), make it a harness input and assume it never changes: `if (f_past_valid) assume (f_sel == $past(f_sel));`. Do not use `(* anyconst *)` or `$anyconst`: yosys-slang accepts the attribute silently but does not hold the value constant, and rejects the function (tool issue [TI1](../verification/tool_issues/README.md#ti1-yosys-slang-does-not-support-symbolic-constants-anyconst), with reproducers). [`regfile_3r1w_formal.sv`](../risc_v_core/formal/regfile_3r1w_formal.sv) shows the pattern.
 - Every proof job also has a `cover` task that reaches the interesting cases, so a proof cannot pass vacuously because its assumptions rule everything out.
 - Check that a new property can fail: introduce a bug by hand, and see the proof fail. The [hello-world README](../verification/hello_world/README.md#mutation-checks) records such checks.
 - Name each property in a comment (P1, P2, …) and list them in the harness header.
@@ -171,6 +171,7 @@ These are the same rules as AMBA AXI. They are checked formally in [`hello_stage
 
 - `make lint` runs Verilator with `-Wall` on each block's RTL, and on its formal harness with `-DFORMAL`. **Any warning fails the build.**
 - Fix the code rather than waive a warning. A waiver that cannot be avoided goes in [`mk/verilator_lint.vlt`](../mk/verilator_lint.vlt), scoped to one file (and signal or line where possible), with a comment that says why. Inline `/* verilator lint_off RULE */ … /* verilator lint_on RULE */` around a single line is acceptable when the reason is local to that line, again with a comment.
+- **Packages:** every module that imports a package uses only some of its constants, and Verilator reports the rest as `UNUSEDPARAM` in each importer. Each package file therefore gets one `UNUSEDPARAM` waiver in `mk/verilator_lint.vlt`, scoped to that file (as for `core_pkg.sv`). It covers package constants only: unused signals and module parameters are still reported. Add the waiver together with the package (confirmed 2026-12-20).
 - Verible (`verible-verilog-lint`, `verible-verilog-format`) is optional in the plan and not installed. If it is added later, its rule configuration goes in `mk/` and the formatting rules below are encoded there.
 
 ## Formatting

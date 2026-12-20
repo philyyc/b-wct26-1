@@ -1,6 +1,6 @@
 # System Architecture Specification
 
-**Version:** 0.93 (draft for review; frozen at Gate G2)
+**Version:** 0.94 (draft for review; frozen at Gate G2)
 **Task:** P1.1 of the [execution plan](execution_plan.md), together with [xtrig_isa_spec.md](xtrig_isa_spec.md)
 **Scope:** the RV32IM + Zicsr + Zfinx core, its FPU, the `Xtrig` coprocessor and the rules that keep all three timeable and verifiable
 
@@ -300,7 +300,7 @@ Steps 2–5 (core) and 6–8 (coprocessor) can run in parallel after G2, as the 
 
 ## 12. Architecture decisions
 
-AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13. AD4, AD6 and AD7 are proposed and are confirmed or changed at G2.
+AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8 and AD9 on 2026-12-20. AD4, AD6 and AD7 are proposed and are confirmed or changed at G2.
 
 | # | Decision | Status | Alternative | Why this one |
 |---|---|---|---|---|
@@ -311,6 +311,8 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13. AD4, AD6 and AD7 are propose
 | AD5 | New top-level `fp_lib/` block | **Confirmed**. The block skeleton exists | Keep primitives in `coprocessor/rtl/common/` | Both the FPU and the coprocessor use them, and they are verified before either |
 | AD6 | Timing target 100 MHz on 7-series −1, with an ECP5 proxy check at ≥ 75 MHz in CI | Proposed | No timing check until G5 | Long paths are found on the commit that adds them, not months later |
 | AD7 | The core decodes `Xtrig` legality from `XTRIG_OP_MASK` (no `accept` handshake) | Proposed | XIF-style `accept` from the coprocessor | Keeps every trap in ID and removes a combinational path across the interface |
+| AD8 | The core decoder handles `custom-0` from P2.1: ISA rules I1–I5 against `XTRIG_OP_MASK`, and DYN resolved from `frm` at decode. It follows ISA spec v0.93 and AD7. If G2 changes the encodings, the rules or AD7, the decoder, its reference model (`risc_v_core/tb/rv32_ref.py`) and its tests change with it | **Confirmed** 2026-12-20 | Decode `custom-0` only in P2.6, with the coprocessor port | The rules are fixed at the ISA level and cost a few gates. Verifying them with the rest of the decoder, exhaustively over `funct7` × `rm` × `frm` and formally for interface rule C4, leaves P2.6 with issue, hold and writeback only |
+| AD9 | FENCE.I is an illegal instruction: Zifencei is not implemented. FENCE is a no-op | **Confirmed** 2026-12-20 | Implement FENCE.I as a pipeline flush | Plan D3 does not include Zifencei, and there are no caches and no self-modifying code. It matches Spike run with `--isa=rv32im_zicsr_zfinx`, the reference for RISCOF and co-simulation, so the two cannot disagree. Adding Zifencei later is a decoder change plus a flush |
 
 ## 13. References
 
@@ -333,3 +335,4 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13. AD4, AD6 and AD7 are propose
 | 0.91 | 2026-12-13 | AD1, AD2, AD3 and AD5 confirmed. `fp_lib/` block created |
 | 0.92 | 2026-12-13 | §5.3 now summarises the `xu` port and refers to coprocessor_interface.md for its rules |
 | 0.93 | 2026-12-19 | §7.1 units updated with the Phase 1 model results: quarter-turn range reduction with a fast path, exponent-scaled CORDIC, polynomial ROM sizes and segment-0 form, `fx_divsqrt` uses, front-end constants and small arguments rounded by `fp_round`; `atan2` small-ratio rule in `fx_divsqrt`; asin/acos method fixed at G1 |
+| 0.94 | 2026-12-20 | §12: AD8 (`Xtrig` decode in the core decoder from P2.1) and AD9 (FENCE.I illegal, no Zifencei) added and confirmed |

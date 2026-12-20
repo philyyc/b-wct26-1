@@ -22,11 +22,11 @@ Until the pipeline top `core_top` exists (P2.2), the Makefile lints and synthesi
 ## Decode decisions
 
 - **FENCE** is a no-op (one hart, no caches). Its `fm`, `pred` and `succ` fields are ignored, as the ISA allows.
-- **FENCE.I** is illegal: Zifencei is not in the ISA (plan D3), which matches Spike run with `--isa=rv32im_zicsr_zfinx`.
+- **FENCE.I** is illegal: Zifencei is not in the ISA (plan D3, architecture decision AD9), which matches Spike run with `--isa=rv32im_zicsr_zfinx`.
 - **SYSTEM** with `funct3 = 000` is legal only as the exact words ECALL, EBREAK, MRET and WFI.
 - **CSR** instructions: the decoder reports whether the CSR is read (`csr_read`: not for CSRRW[I] with `rd = x0`) and written (`csr_write`: not for CSRRS[I]/CSRRC[I] with `rs1`/`uimm = 0`). Whether the address exists and whether a write to a read-only CSR traps is decided by the CSR unit (P2.4).
 - **M** instructions go to the multiplier or divider on the `xu` port (`xu_op = funct3[1:0]`).
-- **Xtrig** legality (rules I1–I5) is decided at decode, against `XTRIG_OP_MASK`, so the coprocessor sees only legal operations with a resolved rounding mode (interface rule C4). A mask with bit 3 set (the reserved encoding) stops `make lint` and synthesis with an elaboration error.
+- **Xtrig** legality (rules I1–I5) is decided at decode (architecture decision AD8; ISA spec v0.93, to be rechecked at G2), against `XTRIG_OP_MASK`, so the coprocessor sees only legal operations with a resolved rounding mode (interface rule C4). A mask with bit 3 set (the reserved encoding) stops `make lint` and synthesis with an elaboration error.
 - **Zfinx** opcodes decode as illegal until Phase 3 (P3.6).
 - An illegal instruction has every effect-causing field cleared: only its trap marker travels down the pipeline (formal property P1).
 

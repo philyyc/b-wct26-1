@@ -19,7 +19,7 @@ The plan is organised into phases with **exit criteria** and **decision gates (G
 |---|---|---|
 | D1 | Base core | Custom core written from scratch |
 | D2 | HDL | SystemVerilog |
-| D3 | Core ISA | RV32IM + Zicsr + Zfinx, M-mode only |
+| D3 | Core ISA | RV32IM + Zicsr + Zfinx, M-mode only. No Zifencei: FENCE.I is illegal (architecture decision AD9) |
 | D4 | Microarchitecture | Classic 5-stage in-order (IF/ID/EX/MEM/WB) with forwarding, and an interlock on coprocessor results |
 | D5 | FPU | Custom, written from scratch (Zfinx) |
 | D6 | Trig unit attachment | Tightly-coupled coprocessor on custom-0, using a valid/ready handshake |
@@ -159,7 +159,7 @@ Exit criteria: met, locally and in CI. **Phase 0 is complete**, apart from the d
 
 | ID | Status | Where |
 |---|---|---|
-| 2.1 | Done: `core_pkg`, `decoder`, `regfile_3r1w`, `alu`, `branch_unit`. The decoder covers RV32IM, Zicsr, ECALL/EBREAK/MRET/WFI and FENCE (FENCE.I illegal: no Zifencei), and already decodes custom-0 with `Xtrig` rules I1–I5 and DYN resolution (ISA spec v0.93, ahead of P2.6); Zfinx decode follows in P3.6. cocotb tests against an independent mask/match reference model (≈ 1.2 M vectors, three `XTRIG_OP_MASK` builds); SymbiYosys proofs of the decoder invariants (all 2³² words) and of the register file (k-induction); mutation checks recorded. Lint and synthesis clean. `mk/hdl.mk` gained `TOPS`/`FORMAL_TOPS` so the units are checked separately until `core_top` (P2.2) | [`risc_v_core/`](../risc_v_core/README.md) |
+| 2.1 | Done: `core_pkg`, `decoder`, `regfile_3r1w`, `alu`, `branch_unit`. The decoder covers RV32IM, Zicsr, ECALL/EBREAK/MRET/WFI and FENCE (FENCE.I illegal: no Zifencei), and already decodes custom-0 with `Xtrig` rules I1–I5 and DYN resolution (ISA spec v0.93, ahead of P2.6; AD8); Zfinx decode follows in P3.6. cocotb tests against an independent mask/match reference model (≈ 1.2 M vectors, three `XTRIG_OP_MASK` builds); SymbiYosys proofs of the decoder invariants (all 2³² words) and of the register file (k-induction); mutation checks recorded. Lint and synthesis clean. `mk/hdl.mk` gained `TOPS`/`FORMAL_TOPS` so the units are checked separately until `core_top` (P2.2). **Confirmed 2026-12-20:** AD8 and AD9 ([architecture spec §12](architecture_spec.md#12-architecture-decisions)), `TOPS`/`FORMAL_TOPS` ([build_system.md](build_system.md#repository-conventions)), and one `UNUSEDPARAM` lint waiver per package ([coding_style.md](coding_style.md#lint)). Tool issue TI1 found and recorded: yosys-slang does not support `anyconst`, so formal harnesses use an assumed-constant input ([`verification/tool_issues/`](../verification/tool_issues/README.md)) | [`risc_v_core/`](../risc_v_core/README.md) |
 
 Not yet done from the architecture spec's build step 2: `xu_stub` and `xu_port_props` (with P2.6), and the `make timing` ECP5 proxy check (architecture spec §9; with the pipeline, P2.2).
 

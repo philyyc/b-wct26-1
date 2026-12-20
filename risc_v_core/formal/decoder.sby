@@ -1,0 +1,27 @@
+# SymbiYosys job for the decoder (task P2.1). Run with `make formal`.
+#   prove: the invariants in decoder_formal.sv for every instruction word and frm
+#          (the decoder is combinational, so depth 1 is a complete proof)
+#   cover: each instruction class is reachable (guards against vacuous proofs)
+# Keep [files] in step with ../rtl/sources.f.
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 1
+cover: mode cover
+cover: depth 1
+
+[engines]
+smtbmc yices
+
+[script]
+read_slang -D FORMAL core_pkg.sv decoder.sv decoder_formal.sv --top decoder_formal
+prep -top decoder_formal
+
+[files]
+../rtl/core_pkg.sv
+../rtl/decoder.sv
+decoder_formal.sv

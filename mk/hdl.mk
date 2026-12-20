@@ -4,7 +4,11 @@
 #
 #   BLOCK        short name used in messages                      (required)
 #   TOP          top-level module for lint and synthesis          (required once rtl/ has code)
+#   TOPS         several tops, each linted and synthesised on its own
+#                (optional, defaults to TOP): for a block whose units are not
+#                yet instantiated under one top
 #   FORMAL_TOP   formal wrapper module, linted with -DFORMAL      (optional)
+#   FORMAL_TOPS  several formal wrappers (optional, defaults to FORMAL_TOP)
 #   FORMAL_SRCS  formal wrapper source files                      (optional)
 #
 # Conventions (doc/build_system.md):
@@ -26,6 +30,9 @@ FILELIST   ?= rtl/sources.f
 TB_DIR     ?= tb
 FORMAL_DIR ?= formal
 
+TOPS        ?= $(TOP)
+FORMAL_TOPS ?= $(FORMAL_TOP)
+
 RTL_SRCS  := $(if $(wildcard $(FILELIST)),$(addprefix $(BLOCK_DIR)/,$(shell grep -v -e '^//' -e '^[[:space:]]*$$' $(FILELIST))))
 TB_TESTS  := $(wildcard $(TB_DIR)/test_*.py)
 SBY_FILES := $(wildcard $(FORMAL_DIR)/*.sby)
@@ -36,12 +43,14 @@ lint:
 ifeq ($(strip $(RTL_SRCS)),)
 	@echo "[$(BLOCK)] lint: no RTL yet, skipped"
 else
-	@echo "[$(BLOCK)] lint: $(TOP)"
-	$(VERILATOR) $(VERILATOR_LINT_FLAGS) --top-module $(TOP) $(RTL_SRCS)
-ifneq ($(strip $(FORMAL_TOP)),)
-	@echo "[$(BLOCK)] lint: $(FORMAL_TOP) (-DFORMAL)"
-	$(VERILATOR) $(VERILATOR_LINT_FLAGS) -DFORMAL --top-module $(FORMAL_TOP) $(RTL_SRCS) $(addprefix $(BLOCK_DIR)/,$(FORMAL_SRCS))
-endif
+	@for t in $(TOPS); do \
+	  echo "[$(BLOCK)] lint: $$t"; \
+	  $(VERILATOR) $(VERILATOR_LINT_FLAGS) --top-module $$t $(RTL_SRCS) || exit 1; \
+	done
+	@for t in $(FORMAL_TOPS); do \
+	  echo "[$(BLOCK)] lint: $$t (-DFORMAL)"; \
+	  $(VERILATOR) $(VERILATOR_LINT_FLAGS) -DFORMAL --top-module $$t $(RTL_SRCS) $(addprefix $(BLOCK_DIR)/,$(FORMAL_SRCS)) || exit 1; \
+	done
 endif
 
 sim:
@@ -70,11 +79,13 @@ synth:
 ifeq ($(strip $(RTL_SRCS)),)
 	@echo "[$(BLOCK)] synth: no RTL yet, skipped"
 else
-	@echo "[$(BLOCK)] synth: $(TOP) (Yosys generic synthesis via slang)"
 	@mkdir -p $(BUILD_DIR)/synth
-	$(YOSYS) -q -m slang -l $(BUILD_DIR)/synth/$(TOP).log \
-	  -p "read_slang $(RTL_SRCS) --top $(TOP); synth -top $(TOP); check -assert; tee -q -o $(BUILD_DIR)/synth/$(TOP)_stat.txt stat"
-	@echo "[$(BLOCK)] synth: cell report in $(BUILD_DIR)/synth/$(TOP)_stat.txt"
+	@for t in $(TOPS); do \
+	  echo "[$(BLOCK)] synth: $$t (Yosys generic synthesis via slang)"; \
+	  $(YOSYS) -q -m slang -l $(BUILD_DIR)/synth/$$t.log \
+	    -p "read_slang $(RTL_SRCS) --top $$t; synth -top $$t; check -assert; tee -q -o $(BUILD_DIR)/synth/$${t}_stat.txt stat" || exit 1; \
+	  echo "[$(BLOCK)] synth: cell report in $(BUILD_DIR)/synth/$${t}_stat.txt"; \
+	done
 endif
 
 clean:

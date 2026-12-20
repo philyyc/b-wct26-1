@@ -11,5 +11,9 @@
 // Example:
 //   // ROM contents are generated; unused upper address range is intentional.
 //   lint_off -rule UNUSEDSIGNAL -file "*/coprocessor/rtl/poly/coeff_rom.sv" -match "*addr_i*"
-//
-// No waivers yet.
+
+// A package is a library of constants: each module that imports it uses only
+// some of them, and Verilator reports the rest as unused in every importer.
+// Waived for package constants only; unused signals and module parameters
+// are still reported.
+lint_off -rule UNUSEDPARAM -file "*/risc_v_core/rtl/core_pkg.sv"

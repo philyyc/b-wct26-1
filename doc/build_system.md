@@ -54,7 +54,7 @@ pytest.ini               lets every test import verification/scripts/ and coproc
 verification/scripts/
   cocotb_flow.py         shared cocotb runner used by every testbench
 <block>/                 fp_lib, risc_v_core, coprocessor, integration, verification/hello_world
-  Makefile               sets BLOCK, TOP, FORMAL_TOP, FORMAL_SRCS; includes mk/hdl.mk
+  Makefile               sets BLOCK, TOP (or TOPS), FORMAL_TOP(S), FORMAL_SRCS; includes mk/hdl.mk
   rtl/sources.f          RTL files in compile order, packages first
   rtl/*.sv
   tb/test_<module>.py    cocotb tests and their pytest entry point
@@ -72,6 +72,14 @@ FORMAL_TOP  := hello_stage_formal            # formal harness, linted with -DFOR
 FORMAL_SRCS := formal/hello_stage_formal.sv
 
 include ../../mk/hdl.mk
+```
+
+A block whose units are not yet instantiated under one top sets `TOPS` (and `FORMAL_TOPS`) to a list instead. Each module is then linted and synthesised on its own, with a cell report per module. [`risc_v_core/Makefile`](../risc_v_core/Makefile) does this for the P2.1 units until the pipeline top exists:
+
+```make
+TOPS        := decoder regfile_3r1w alu branch_unit
+FORMAL_TOPS := decoder_formal regfile_3r1w_formal
+FORMAL_SRCS := formal/decoder_formal.sv formal/regfile_3r1w_formal.sv
 ```
 
 `rtl/sources.f` is the single list of RTL files. `mk/hdl.mk` reads it for lint and synthesis, and `cocotb_flow.py` reads it for simulation. Lines starting with `//` are comments. The one exception is a SymbiYosys job: its `[files]` section must list the same files again, because SymbiYosys copies them into its work folder. Each `.sby` file says so in its header.

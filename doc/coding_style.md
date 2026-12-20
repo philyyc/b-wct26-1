@@ -162,6 +162,7 @@ These are the same rules as AMBA AXI. They are checked formally in [`hello_stage
   always @(posedge clk_i) f_past_valid <= 1'b1;   // plain always, not always_ff
   ```
 - Assume reset in the first cycle (`if (!f_past_valid) assume (rst_i);`), and assume only what the environment really guarantees (e.g. the input handshake rules).
+- For a symbolic constant (for example "an arbitrary register" in a register-file proof), make it a harness input and assume it never changes: `if (f_past_valid) assume (f_sel == $past(f_sel));`. Do not use the `(* anyconst *)` attribute: yosys-slang ignores it, and the signal becomes a separate unconstrained value at each use ([`regfile_3r1w_formal.sv`](../risc_v_core/formal/regfile_3r1w_formal.sv)).
 - Every proof job also has a `cover` task that reaches the interesting cases, so a proof cannot pass vacuously because its assumptions rule everything out.
 - Check that a new property can fail: introduce a bug by hand, and see the proof fail. The [hello-world README](../verification/hello_world/README.md#mutation-checks) records such checks.
 - Name each property in a comment (P1, P2, …) and list them in the harness header.

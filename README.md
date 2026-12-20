@@ -1,6 +1,6 @@
 # B-WCT26-1: Energy-efficient RISC-V ISA Extension for Trigonometric Functions
 
-> **Status:** Phase 0 (infrastructure) complete. Phase 1 (specification and models) nearly complete: ISA, architecture and interface specs drafted; golden reference and bit-accurate C models of both engines, swept exhaustively; energy model and shortlist done. Gate G1 (asin/acos method) is decided; G2 (spec freeze) is next. See [doc/execution_plan.md](doc/execution_plan.md).
+> **Status:** Phase 0 (infrastructure) complete. Phase 1 (specification and models) nearly complete: ISA, architecture and interface specs drafted; golden reference and bit-accurate C models of both engines, swept exhaustively; energy model and shortlist done. Gate G1 (asin/acos method) is decided; G2 (spec freeze) is next. Phase 2 (core) has started: decoder, register file, ALU and branch unit are done (P2.1). See [doc/execution_plan.md](doc/execution_plan.md).
 
 ## Overview
 

@@ -2,7 +2,7 @@
 
 **Project:** Energy-efficient RISC-V ISA Extension for Trigonometric Functions
 **Status:** Baseline, reviewed 2026-12-13
-**Last updated:** 2026-12-19
+**Last updated:** 2026-12-20
 
 The plan is organised into phases with **exit criteria** and **decision gates (G#)**. It has no fixed dates. Work is done by one person with AI assistance, so each task is sized to finish and verify in one or a few sessions. Later phases can overlap earlier ones where the dependency graph below allows it.
 
@@ -154,6 +154,14 @@ Exit criteria: met, locally and in CI. **Phase 0 is complete**, apart from the d
 | 2.9 | riscv-formal with SymbiYosys (RVFI port), plus pipeline/handshake assertions | `risc_v_core/formal/` |
 
 **Exit criteria:** riscv-arch-test passes for RV32IM and the privileged tests in scope, the riscv-formal checks pass to the chosen depth, and a C "hello world" runs in simulation.
+
+**Progress (2026-12-20):**
+
+| ID | Status | Where |
+|---|---|---|
+| 2.1 | Done: `core_pkg`, `decoder`, `regfile_3r1w`, `alu`, `branch_unit`. The decoder covers RV32IM, Zicsr, ECALL/EBREAK/MRET/WFI and FENCE (FENCE.I illegal: no Zifencei), and already decodes custom-0 with `Xtrig` rules I1–I5 and DYN resolution (ISA spec v0.93, ahead of P2.6); Zfinx decode follows in P3.6. cocotb tests against an independent mask/match reference model (≈ 1.2 M vectors, three `XTRIG_OP_MASK` builds); SymbiYosys proofs of the decoder invariants (all 2³² words) and of the register file (k-induction); mutation checks recorded. Lint and synthesis clean. `mk/hdl.mk` gained `TOPS`/`FORMAL_TOPS` so the units are checked separately until `core_top` (P2.2) | [`risc_v_core/`](../risc_v_core/README.md) |
+
+Not yet done from the architecture spec's build step 2: `xu_stub` and `xu_port_props` (with P2.6), and the `make timing` ECP5 proxy check (architecture spec §9; with the pipeline, P2.2).
 
 ### Phase 3: Zfinx FPU
 

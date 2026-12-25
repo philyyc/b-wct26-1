@@ -54,6 +54,7 @@ mk/
 pytest.ini               lets every test import verification/scripts/ and coprocessor/model/
 verification/scripts/
   cocotb_flow.py         shared cocotb runner used by every testbench
+  xu_port.py             xu port protocol checker, driver and stub unit (P2.3)
 <block>/                 fp_lib, risc_v_core, coprocessor, integration, verification/hello_world
   Makefile               sets BLOCK, TOP (or TOPS), FORMAL_TOP(S), FORMAL_SRCS, and optionally
                          FORMAL_DEFINES, TIMING_TOPS, TIMING_SRCS; includes mk/hdl.mk
@@ -90,7 +91,7 @@ TIMING_SRCS    := timing/core_pipeline_timing.sv
 
 A timing wrapper registers every input and output of the design, so each measured path starts and ends at a flip-flop as it would in the SoC (memory outputs come from BRAM registers). The target is set by `TIMING_MHZ`, the device by `TIMING_DEVICE` and `TIMING_PACKAGE`, and the placement seed by `TIMING_SEED`, all in `mk/config.mk`.
 
-`rtl/sources.f` is the single list of RTL files. `mk/hdl.mk` reads it for lint and synthesis, and `cocotb_flow.py` reads it for simulation. Lines starting with `//` are comments. The one exception is a SymbiYosys job: its `[files]` section must list the same files again, because SymbiYosys copies them into its work folder. Each `.sby` file says so in its header.
+`rtl/sources.f` is the single list of RTL files. `mk/hdl.mk` reads it for lint and synthesis, and `cocotb_flow.py` reads it for simulation. Lines starting with `//` are comments. Paths are relative to the block folder. A block that uses another block's module at source level lists that file with a relative path (`risc_v_core` lists `../fp_lib/rtl/mul_pipe.sv`); the owning block keeps it in its own list and tests it there. The one exception is a SymbiYosys job: its `[files]` section must list the same files again, because SymbiYosys copies them into its work folder. Each `.sby` file says so in its header.
 
 ### Adding RTL to a block
 

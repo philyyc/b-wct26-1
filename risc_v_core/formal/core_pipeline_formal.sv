@@ -1,4 +1,4 @@
-// Formal harness for core_pipeline (task P2.2). Run with `make formal`.
+// Formal harness for core_pipeline (tasks P2.2, P2.3). Run with `make formal`.
 //
 // The pipeline is checked on its own, through its RVFI port (built with
 // RISCV_FORMAL), by bounded model checking from reset. The instruction stream,
@@ -8,6 +8,11 @@
 // What each instruction computes is not checked here (riscv-formal, P2.9);
 // these properties check the pipeline's plumbing for any program.
 //
+// The xu port's inputs are free and constrained only by the unit rules
+// (xu_port_props in ROLE_CORE, X1-X10 assumed): a nondeterministic unit that
+// returns any data, after 1 to L_MAX cycles, and may hold req_ready low for up
+// to READY_MAX cycles. The core rules C1-C9 are asserted.
+//
 // Environment assumptions:
 //   A1  Reset in the first cycle.
 //   A2  Instruction memory: imem_rdata_i holds while imem_req_o was low; and
@@ -15,6 +20,8 @@
 //   A3  f_reg, f_addr and f_word are constants (free inputs held constant;
 //       not anyconst, tool issue TI1). f_reg != x0.
 //   A4  trap_vector_i is 4-byte aligned (mtvec base).
+//   A5  The xu port's unit rules X1, X3, X4, X6, X8, X9, X10, with latency
+//       1..L_MAX and at most READY_MAX cycles of request back-pressure.
 //
 // Properties:
 //   P1  pc_fwd: each retirement's pc_rdata equals the previous retirement's
@@ -38,16 +45,25 @@
 //       the next cycle without trapping, and RVFI reports that same access
 //       (read data included).
 //       So no squashed instruction ever reaches memory.
-//   P7  Liveness: the first instruction retires within 6 cycles of reset,
-//       and then one retires at least every 4 cycles (trap: 4, taken
-//       transfer: 3, reader right after a load: 3).
+//   P7  Liveness: the first instruction retires within 6 + XU_MAX cycles of
+//       reset, and then one retires at least every 4 + XU_MAX cycles (trap:
+//       4, taken transfer: 3, reader right after a load: 3; an xu instruction
+//       adds up to XU_MAX = READY_MAX + L_MAX cycles of waiting in EX).
 //   P8  Every fetch address is 4-byte aligned, including fetches on a path
 //       that is later squashed (a misaligned jump target traps, it is never
 //       fetched).
+//   P9  xu plumbing (an M-only form of xu_plumb, architecture spec §10.3):
+//       every request goes to the multiplier or the divider; each retired M
+//       instruction made exactly one request, whose operands are its
+//       rvfi_rs1/rs2_rdata and whose response is its rvfi_rd_wdata (when rd
+//       is not x0); a retired instruction that is not M made none.
+//   C1-C9  the core rules of the xu port (xu_port_props, ROLE_CORE).
 //
 // Cover: a load-use stall right after the load (2 bubbles) and one
 // instruction later (1 bubble), a taken transfer, a trap, a store, a value
-// read from f_reg forwarded at distance 1 and 2, all within the depth.
+// read from f_reg forwarded at distance 1 and 2, an M instruction retired
+// after request back-pressure, an M result read by the next instruction, and
+// an xu instruction killed in its issue cycle, all within the depth.
 
 `default_nettype none
 
@@ -61,8 +77,15 @@ module core_pipeline_formal
   input word_t      trap_vector_i,
   input reg_addr_t  f_reg,
   input word_t      f_addr,
-  input word_t      f_word
+  input word_t      f_word,
+  input logic       xu_req_ready_i,
+  input logic       xu_rsp_valid_i,
+  input word_t      xu_rsp_data_i
 );
+
+  localparam int unsigned L_MAX     = 3;
+  localparam int unsigned READY_MAX = 1;
+  localparam int unsigned XU_MAX    = L_MAX + READY_MAX;
 
   logic        imem_req;
   word_t       imem_addr;
@@ -98,6 +121,15 @@ module core_pipeline_formal
   word_t       rvfi_mem_rdata;
   word_t       rvfi_mem_wdata;
 
+  xu_unit_e    xu_unit;
+  logic        xu_req_valid;
+  xu_op_t      xu_req_op;
+  rm_t         xu_req_rm;
+  word_t       xu_req_a;
+  word_t       xu_req_b;
+  logic        xu_rsp_ready;
+  logic        xu_kill;
+
   core_pipeline u_dut (
     .clk_i            (clk_i),
     .rst_i            (rst_i),
@@ -115,6 +147,17 @@ module core_pipeline_formal
     .trap_pc_o        (trap_pc),
     .trap_tval_o      (trap_tval),
     .trap_vector_i    (trap_vector_i),
+    .xu_unit_o        (xu_unit),
+    .xu_req_valid_o   (xu_req_valid),
+    .xu_req_ready_i   (xu_req_ready_i),
+    .xu_req_op_o      (xu_req_op),
+    .xu_req_rm_o      (xu_req_rm),
+    .xu_req_a_o       (xu_req_a),
+    .xu_req_b_o       (xu_req_b),
+    .xu_rsp_valid_i   (xu_rsp_valid_i),
+    .xu_rsp_ready_o   (xu_rsp_ready),
+    .xu_rsp_data_i    (xu_rsp_data_i),
+    .xu_kill_o        (xu_kill),
     .rvfi_valid_o     (rvfi_valid),
     .rvfi_order_o     (rvfi_order),
     .rvfi_insn_o      (rvfi_insn),
@@ -136,6 +179,36 @@ module core_pipeline_formal
     .rvfi_mem_wmask_o (rvfi_mem_wmask),
     .rvfi_mem_rdata_o (rvfi_mem_rdata),
     .rvfi_mem_wdata_o (rvfi_mem_wdata)
+  );
+
+  // A5 (assumed) and the core rules C1-C9 (asserted)
+  logic       f_xu_outstanding;
+  logic [7:0] f_xu_age;
+
+  xu_port_props #(
+    .ROLE      (1'b1),                      // ROLE_CORE
+    .OP_W      (XU_OP_W),
+    .OP_MASK   (32'h0000_000F),             // mul_op_e, div_op_e
+    .L_MAX     (L_MAX),
+    .CHECK_X7  (1'b0),
+    .READY_MAX (READY_MAX),
+    .INT_UNIT  (1'b1)
+  ) u_xu_props (
+    .clk_i         (clk_i),
+    .rst_i         (rst_i),
+    .req_valid     (xu_req_valid),
+    .req_ready     (xu_req_ready_i),
+    .req_op        (xu_req_op),
+    .req_rm        (xu_req_rm),
+    .req_a         (xu_req_a),
+    .req_b         (xu_req_b),
+    .rsp_valid     (xu_rsp_valid_i),
+    .rsp_ready     (xu_rsp_ready),
+    .rsp_data      (xu_rsp_data_i),
+    .rsp_flags     (5'b00000),
+    .kill          (xu_kill),
+    .f_outstanding (f_xu_outstanding),
+    .f_age         (f_xu_age)
   );
 
 `ifdef FORMAL
@@ -275,9 +348,9 @@ module core_pipeline_formal
       if (f_dmem_q) assert (rvfi_valid && !rvfi_trap);
       // P7
       if (f_retired) begin
-        assert (f_gap <= 4'd4);
+        assert (f_gap <= 4'(4 + XU_MAX));
       end else begin
-        assert (f_gap <= 4'd6);
+        assert (f_gap <= 4'(6 + XU_MAX));
       end
       // P8
       if (imem_req) assert (imem_addr[1:0] == 2'b00);
@@ -296,8 +369,106 @@ module core_pipeline_formal
     end
   end
 
+  // ---- P9: xu plumbing ---------------------------------------------------------------------
+  //
+  // A record per request, in order: its operands, and its response once
+  // accepted. An xu instruction retires two cycles after its response, and
+  // the next one can make its request in the cycle after that response, so at
+  // most two records are live.
+
+  logic       f_is_m;          // the retiring instruction is an M instruction
+  logic       f_m_retire;
+  logic       f_req_fire;
+  logic       f_rsp_fire;
+  logic [1:0] f_n;             // live records
+  logic       f_has_rsp [2];
+  word_t      f_rec_a   [2];
+  word_t      f_rec_b   [2];
+  word_t      f_rec_d   [2];
+
+  assign f_is_m     = rvfi_insn[6:0] == OPC_OP && rvfi_insn[31:25] == F7_MULDIV;
+  assign f_m_retire = rvfi_valid && f_is_m && !rvfi_trap;
+  assign f_req_fire = xu_req_valid && xu_req_ready_i;
+  assign f_rsp_fire = xu_rsp_valid_i && xu_rsp_ready;
+
+  // Records after this cycle's retirement (pop) and before its request (push).
+  logic [1:0] f_n_pop;
+  logic       f_newest;        // index of the newest record after the pop
+  logic       f_has_pop [2];
+  word_t      f_a_pop   [2];
+  word_t      f_b_pop   [2];
+  word_t      f_d_pop   [2];
+
+  always_comb begin
+    f_n_pop      = f_n;
+    f_has_pop[0] = f_has_rsp[0];
+    f_has_pop[1] = f_has_rsp[1];
+    f_a_pop[0]   = f_rec_a[0];
+    f_a_pop[1]   = f_rec_a[1];
+    f_b_pop[0]   = f_rec_b[0];
+    f_b_pop[1]   = f_rec_b[1];
+    f_d_pop[0]   = f_rec_d[0];
+    f_d_pop[1]   = f_rec_d[1];
+    if (f_m_retire && f_n != 2'd0) begin
+      f_n_pop      = f_n - 2'd1;
+      f_has_pop[0] = f_has_rsp[1];
+      f_a_pop[0]   = f_rec_a[1];
+      f_b_pop[0]   = f_rec_b[1];
+      f_d_pop[0]   = f_rec_d[1];
+      f_has_pop[1] = 1'b0;
+    end
+  end
+
+  assign f_newest = (f_n_pop == 2'd2);
+
+  always @(posedge clk_i) begin
+    if (rst_i) begin
+      f_n          <= 2'd0;
+      f_has_rsp[0] <= 1'b0;
+      f_has_rsp[1] <= 1'b0;
+    end else begin
+      f_n          <= f_n_pop;
+      f_has_rsp[0] <= f_has_pop[0];
+      f_has_rsp[1] <= f_has_pop[1];
+      f_rec_a[0]   <= f_a_pop[0];
+      f_rec_a[1]   <= f_a_pop[1];
+      f_rec_b[0]   <= f_b_pop[0];
+      f_rec_b[1]   <= f_b_pop[1];
+      f_rec_d[0]   <= f_d_pop[0];
+      f_rec_d[1]   <= f_d_pop[1];
+      // The response belongs to the newest record (one operation in flight).
+      if (f_rsp_fire && f_n_pop != 2'd0) begin
+        f_has_rsp[f_newest] <= 1'b1;
+        f_rec_d[f_newest]   <= xu_rsp_data_i;
+      end
+      if (f_req_fire && f_n_pop != 2'd2) begin
+        f_n                 <= f_n_pop + 2'd1;
+        f_has_rsp[f_n_pop[0]] <= 1'b0;
+        f_rec_a[f_n_pop[0]] <= xu_req_a;
+        f_rec_b[f_n_pop[0]] <= xu_req_b;
+      end
+    end
+  end
+
+  always @(posedge clk_i) begin
+    if (f_past_valid && !rst_i) begin
+      if (xu_req_valid) assert (xu_unit == XU_MUL || xu_unit == XU_DIV);
+      if (f_req_fire) assert (f_n_pop != 2'd2);
+      if (f_rsp_fire) assert (f_n_pop != 2'd0 && !f_has_pop[f_newest]);
+      if (f_m_retire) begin
+        assert (f_n != 2'd0 && f_has_rsp[0]);
+        assert (rvfi_rs1_rdata == f_rec_a[0] && rvfi_rs2_rdata == f_rec_b[0]);
+        if (rvfi_rd_addr != '0) assert (rvfi_rd_wdata == f_rec_d[0]);
+      end
+      // A record with its response is the next xu retirement: nothing else
+      // retires before it except instructions already past EX.
+      if (rvfi_valid && !f_m_retire) assert (!(f_n == 2'd2 && f_has_rsp[1]));
+    end
+  end
+
   // ---- Cover ----------------------------------------------------------------------------
 
+  logic f_prev_m;
   logic f_prev_load, f_prev2_load;
   reg_addr_t f_prev_rd, f_prev2_rd;
   logic [1:0] f_since_write;  // retirements since f_reg was written (saturating)
@@ -309,6 +480,7 @@ module core_pipeline_formal
       f_since_write <= 2'd3;
     end else if (rvfi_valid) begin
       f_prev_load   <= rvfi_mem_rmask != 4'b0000;
+      f_prev_m      <= f_is_m && !rvfi_trap;
       f_prev_rd     <= rvfi_rd_addr;
       f_prev2_load  <= f_prev_load;
       f_prev2_rd    <= f_prev_rd;
@@ -317,6 +489,13 @@ module core_pipeline_formal
       end else if (f_since_write != 2'd3) begin
         f_since_write <= f_since_write + 2'd1;
       end
+    end
+  end
+
+  always @(posedge clk_i) begin
+    if (f_past_valid && !rst_i) begin
+      cover (xu_kill);                                                   // killed at issue
+      cover (f_xu_outstanding && f_xu_age == 8'(L_MAX) && xu_rsp_valid_i);  // latency L_MAX
     end
   end
 
@@ -330,6 +509,8 @@ module core_pipeline_formal
       cover (rvfi_mem_wmask != 4'b0000);
       cover (f_rd1 && f_since_write == 2'd0 && rvfi_rd_addr != f_reg);   // distance 1
       cover (f_rd2 && f_since_write == 2'd1);                            // distance 2
+      cover (f_is_m && rvfi_rd_addr == f_reg && f_gap >= 4'd4);          // M after back-pressure
+      cover (f_rd1 && f_since_write == 2'd0 && f_prev_m);                // M result, distance 1
     end
   end
 `endif

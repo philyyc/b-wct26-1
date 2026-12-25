@@ -1,0 +1,229 @@
+// Top level of the RV32IM core (task P2.3; architecture spec §5).
+//
+// Composes the 5-stage pipeline with the units around it:
+//   core_pipeline  the pipeline (fetch, decode, forwarding, hazards, EX hold,
+//                  commit point, RVFI)
+//   xu_router      routes the pipeline's xu port to the unit of the
+//                  instruction in EX
+//   mul_unit       MUL, MULH, MULHSU, MULHU: latency 3
+//   div_unit       DIV, DIVU, REM, REMU: latency 35
+//
+// Later tasks add the CSR unit (P2.4), the trap unit (P2.5), the exported
+// coprocessor port (P2.6) and the FPU (Phase 3). Until the trap unit exists,
+// the pipeline's trap port is a port of this module (core_pipeline.sv
+// describes it), as are the memory ports.
+//
+// Timing (core_pipeline.sv): one instruction per cycle without hazards. An M
+// instruction holds EX for its unit's latency, so it costs 3 (multiply) or 35
+// (divide) bubbles, and its result forwards to the next instruction like an
+// ALU result.
+//
+// Parameters:
+//   RESET_PC  first fetch address after reset (4-byte aligned)
+
+`default_nettype none
+
+module core_top
+  import core_pkg::*;
+#(
+  parameter word_t RESET_PC = 32'h0000_0000
+) (
+  input  logic        clk_i,
+  input  logic        rst_i,
+
+  // Instruction memory
+  output logic        imem_req_o,
+  output word_t       imem_addr_o,
+  input  word_t       imem_rdata_i,
+
+  // Data memory
+  output logic        dmem_req_o,
+  output logic        dmem_we_o,
+  output logic [3:0]  dmem_be_o,
+  output word_t       dmem_addr_o,
+  output word_t       dmem_wdata_o,
+  input  word_t       dmem_rdata_i,
+
+  // Commit-point trap (to the trap unit, P2.5)
+  output logic        trap_o,
+  output exc_cause_e  trap_cause_o,
+  output word_t       trap_pc_o,
+  output word_t       trap_tval_o,
+  input  word_t       trap_vector_i
+
+`ifdef RISCV_FORMAL
+  ,
+  // RVFI (core_rvfi)
+  output logic        rvfi_valid_o,
+  output logic [63:0] rvfi_order_o,
+  output word_t       rvfi_insn_o,
+  output logic        rvfi_trap_o,
+  output logic        rvfi_halt_o,
+  output logic        rvfi_intr_o,
+  output logic [1:0]  rvfi_mode_o,
+  output logic [1:0]  rvfi_ixl_o,
+  output reg_addr_t   rvfi_rs1_addr_o,
+  output reg_addr_t   rvfi_rs2_addr_o,
+  output word_t       rvfi_rs1_rdata_o,
+  output word_t       rvfi_rs2_rdata_o,
+  output reg_addr_t   rvfi_rd_addr_o,
+  output word_t       rvfi_rd_wdata_o,
+  output word_t       rvfi_pc_rdata_o,
+  output word_t       rvfi_pc_wdata_o,
+  output word_t       rvfi_mem_addr_o,
+  output logic [3:0]  rvfi_mem_rmask_o,
+  output logic [3:0]  rvfi_mem_wmask_o,
+  output word_t       rvfi_mem_rdata_o,
+  output word_t       rvfi_mem_wdata_o
+`endif
+);
+
+  // ---- xu port ------------------------------------------------------------------------
+
+  xu_unit_e   xu_unit;
+  logic       xu_req_valid;
+  logic       xu_req_ready;
+  xu_op_t     xu_req_op;
+  rm_t        xu_req_rm;
+  word_t      xu_req_a;
+  word_t      xu_req_b;
+  logic       xu_rsp_valid;
+  logic       xu_rsp_ready;
+  word_t      xu_rsp_data;
+  logic [4:0] xu_rsp_flags;
+  logic       xu_kill;
+
+  logic       mul_req_valid;
+  logic       mul_req_ready;
+  logic       mul_rsp_valid;
+  logic       mul_rsp_ready;
+  word_t      mul_rsp_data;
+  logic [4:0] mul_rsp_flags;
+
+  logic       div_req_valid;
+  logic       div_req_ready;
+  logic       div_rsp_valid;
+  logic       div_rsp_ready;
+  word_t      div_rsp_data;
+  logic [4:0] div_rsp_flags;
+
+  // ---- Pipeline -----------------------------------------------------------------------
+
+  core_pipeline #(
+    .RESET_PC (RESET_PC)
+  ) u_core_pipeline (
+    .clk_i            (clk_i),
+    .rst_i            (rst_i),
+    .imem_req_o       (imem_req_o),
+    .imem_addr_o      (imem_addr_o),
+    .imem_rdata_i     (imem_rdata_i),
+    .dmem_req_o       (dmem_req_o),
+    .dmem_we_o        (dmem_we_o),
+    .dmem_be_o        (dmem_be_o),
+    .dmem_addr_o      (dmem_addr_o),
+    .dmem_wdata_o     (dmem_wdata_o),
+    .dmem_rdata_i     (dmem_rdata_i),
+    .trap_o           (trap_o),
+    .trap_cause_o     (trap_cause_o),
+    .trap_pc_o        (trap_pc_o),
+    .trap_tval_o      (trap_tval_o),
+    .trap_vector_i    (trap_vector_i),
+    .xu_unit_o        (xu_unit),
+    .xu_req_valid_o   (xu_req_valid),
+    .xu_req_ready_i   (xu_req_ready),
+    .xu_req_op_o      (xu_req_op),
+    .xu_req_rm_o      (xu_req_rm),
+    .xu_req_a_o       (xu_req_a),
+    .xu_req_b_o       (xu_req_b),
+    .xu_rsp_valid_i   (xu_rsp_valid),
+    .xu_rsp_ready_o   (xu_rsp_ready),
+    .xu_rsp_data_i    (xu_rsp_data),
+    .xu_kill_o        (xu_kill)
+`ifdef RISCV_FORMAL
+    ,
+    .rvfi_valid_o     (rvfi_valid_o),
+    .rvfi_order_o     (rvfi_order_o),
+    .rvfi_insn_o      (rvfi_insn_o),
+    .rvfi_trap_o      (rvfi_trap_o),
+    .rvfi_halt_o      (rvfi_halt_o),
+    .rvfi_intr_o      (rvfi_intr_o),
+    .rvfi_mode_o      (rvfi_mode_o),
+    .rvfi_ixl_o       (rvfi_ixl_o),
+    .rvfi_rs1_addr_o  (rvfi_rs1_addr_o),
+    .rvfi_rs2_addr_o  (rvfi_rs2_addr_o),
+    .rvfi_rs1_rdata_o (rvfi_rs1_rdata_o),
+    .rvfi_rs2_rdata_o (rvfi_rs2_rdata_o),
+    .rvfi_rd_addr_o   (rvfi_rd_addr_o),
+    .rvfi_rd_wdata_o  (rvfi_rd_wdata_o),
+    .rvfi_pc_rdata_o  (rvfi_pc_rdata_o),
+    .rvfi_pc_wdata_o  (rvfi_pc_wdata_o),
+    .rvfi_mem_addr_o  (rvfi_mem_addr_o),
+    .rvfi_mem_rmask_o (rvfi_mem_rmask_o),
+    .rvfi_mem_wmask_o (rvfi_mem_wmask_o),
+    .rvfi_mem_rdata_o (rvfi_mem_rdata_o),
+    .rvfi_mem_wdata_o (rvfi_mem_wdata_o)
+`endif
+  );
+
+  // ---- Units --------------------------------------------------------------------------
+
+  xu_router u_xu_router (
+    .unit_i          (xu_unit),
+    .req_valid_i     (xu_req_valid),
+    .req_ready_o     (xu_req_ready),
+    .rsp_valid_o     (xu_rsp_valid),
+    .rsp_ready_i     (xu_rsp_ready),
+    .rsp_data_o      (xu_rsp_data),
+    .rsp_flags_o     (xu_rsp_flags),
+    .mul_req_valid_o (mul_req_valid),
+    .mul_req_ready_i (mul_req_ready),
+    .mul_rsp_valid_i (mul_rsp_valid),
+    .mul_rsp_ready_o (mul_rsp_ready),
+    .mul_rsp_data_i  (mul_rsp_data),
+    .mul_rsp_flags_i (mul_rsp_flags),
+    .div_req_valid_o (div_req_valid),
+    .div_req_ready_i (div_req_ready),
+    .div_rsp_valid_i (div_rsp_valid),
+    .div_rsp_ready_o (div_rsp_ready),
+    .div_rsp_data_i  (div_rsp_data),
+    .div_rsp_flags_i (div_rsp_flags)
+  );
+
+  mul_unit u_mul_unit (
+    .clk_i       (clk_i),
+    .rst_i       (rst_i),
+    .req_valid_i (mul_req_valid),
+    .req_ready_o (mul_req_ready),
+    .req_op_i    (xu_req_op),
+    .req_a_i     (xu_req_a),
+    .req_b_i     (xu_req_b),
+    .rsp_valid_o (mul_rsp_valid),
+    .rsp_ready_i (mul_rsp_ready),
+    .rsp_data_o  (mul_rsp_data),
+    .rsp_flags_o (mul_rsp_flags),
+    .kill_i      (xu_kill)
+  );
+
+  div_unit u_div_unit (
+    .clk_i       (clk_i),
+    .rst_i       (rst_i),
+    .req_valid_i (div_req_valid),
+    .req_ready_o (div_req_ready),
+    .req_op_i    (xu_req_op),
+    .req_a_i     (xu_req_a),
+    .req_b_i     (xu_req_b),
+    .rsp_valid_o (div_rsp_valid),
+    .rsp_ready_i (div_rsp_ready),
+    .rsp_data_o  (div_rsp_data),
+    .rsp_flags_o (div_rsp_flags),
+    .kill_i      (xu_kill)
+  );
+
+  // The rounding mode is for the FPU and Xtrig, and fflags accrual arrives
+  // with fcsr (P2.4); the integer units return no flags.
+  logic unused_xu;
+  assign unused_xu = ^{xu_req_rm, xu_rsp_flags};
+
+endmodule
+
+`default_nettype wire

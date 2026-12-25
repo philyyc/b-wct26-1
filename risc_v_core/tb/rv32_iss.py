@@ -1,14 +1,14 @@
-"""Instruction-set simulator and assembler for the pipeline tests (task P2.2).
+"""Instruction-set simulator and assembler for the pipeline tests (tasks P2.2, P2.3).
 
 The ISS executes one instruction per `step()` and returns what the core must
 report on RVFI when it retires that instruction. It is written independently
 of the RTL: instructions are recognised by mnemonic through rv32_ref's
 (mask, match) table, and each mnemonic's effect is written out directly.
 
-ISA profile of the P2.2 pipeline (core_pipeline.sv, id_stage.sv):
-  - RV32I, with FENCE and WFI as no-ops.
-  - M, CSR instructions, MRET and Xtrig raise illegal-instruction until the
-    tasks that add their units (P2.3-P2.6).
+ISA profile of the pipeline (core_pipeline.sv, id_stage.sv):
+  - RV32IM, with FENCE and WFI as no-ops. M results come from rv32_ref.muldiv.
+  - CSR instructions, MRET and Xtrig raise illegal-instruction until the tasks
+    that add their units (P2.4-P2.6).
   - Exceptions: illegal instruction (mtval = word), ECALL (0), EBREAK (pc),
     instruction-address-misaligned on a taken jump/branch (target),
     load/store-address-misaligned (address). A trapping instruction writes
@@ -34,10 +34,14 @@ EXC_LOAD_MISALIGNED = 4
 EXC_STORE_MISALIGNED = 6
 EXC_ECALL_M = 11
 
-# Classes decoded as illegal in P2.2, until their units exist.
-NOT_YET_SUPPORTED = set(ref.MUL_OPS + ref.DIV_OPS) | {
+# Classes decoded as illegal until their units exist.
+NOT_YET_SUPPORTED = {
     "csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci", "mret"} | {
     f"trig.{n}" for n in ref.XTRIG_OPS.values()}
+
+# Instructions executed on the xu port: name -> (unit, op), as core_pkg encodes them.
+XU_OF = {**{n: (ref.XU["MUL"], i) for i, n in enumerate(ref.MUL_OPS)},
+         **{n: (ref.XU["DIV"], i) for i, n in enumerate(ref.DIV_OPS)}}
 
 LOADS = {"lb": (1, True), "lh": (2, True), "lw": (4, False), "lbu": (1, False), "lhu": (2, False)}
 STORES = {"sb": 1, "sh": 2, "sw": 4}
@@ -104,6 +108,7 @@ class Retire:
     tval: int = 0
     redirect: bool = False          # taken branch/jump without an exception
     load_rd: int = 0                # rd of a load that wrote it (load-use source)
+    xu: tuple[int, int] | None = None   # (unit, op) for an instruction on the xu port
 
     RVFI_FIELDS = ("pc_rdata", "insn", "pc_wdata", "trap", "intr", "rs1_addr", "rs2_addr",
                    "rs1_rdata", "rs2_rdata", "rd_addr", "rd_wdata", "mem_addr", "mem_rmask",
@@ -231,6 +236,9 @@ class Rv32Iss:
             op = ref.ALU_OF[name]
             operand_b = imm_i if f["op_b_sel"] == ref.OPB["IMM"] else b
             result = ref.alu(op, a, operand_b)
+        elif name in XU_OF:
+            r.xu = XU_OF[name]
+            result = ref.muldiv(name, a, b)
         elif name in ("fence", "wfi"):
             pass
         else:
@@ -249,7 +257,7 @@ class Rv32Iss:
 
 @dataclass
 class Asm:
-    """Minimal RV32I assembler. Branch/jump targets may be labels (str)."""
+    """Minimal RV32IM assembler. Branch/jump targets may be labels (str)."""
 
     base: int = 0
     words: list = field(default_factory=list)
@@ -276,9 +284,14 @@ class Asm:
 
     # Integer
     def r(self, name: str, rd: int, rs1: int, rs2: int) -> None:
-        f3 = {"add": 0, "sub": 0, "sll": 1, "slt": 2, "sltu": 3, "xor": 4, "srl": 5, "sra": 5,
-              "or": 6, "and": 7}[name]
-        f7 = 0x20 if name in ("sub", "sra") else 0
+        """R-type: RV32I register-register operations and the M extension."""
+        m_ops = ref.MUL_OPS + ref.DIV_OPS
+        if name in m_ops:
+            f3, f7 = m_ops.index(name), 0x01
+        else:
+            f3 = {"add": 0, "sub": 0, "sll": 1, "slt": 2, "sltu": 3, "xor": 4, "srl": 5,
+                  "sra": 5, "or": 6, "and": 7}[name]
+            f7 = 0x20 if name in ("sub", "sra") else 0
         self.word(ref.enc_r(0x33, rd, f3, rs1, rs2, f7))
 
     def i(self, name: str, rd: int, rs1: int, imm: int) -> None:

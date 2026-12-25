@@ -1,4 +1,4 @@
-// Instruction decode stage (task P2.2). Combinational.
+// Instruction decode stage (tasks P2.2, P2.3). Combinational.
 //
 // Decodes the instruction returned by the instruction memory, marks the
 // exceptions found in ID, chooses the forwarding source of each operand
@@ -15,8 +15,8 @@
 //
 // Instruction classes added by later tasks decode as illegal for now, so the
 // pipeline has a defined behaviour for every word (removed task by task):
-//   M (MUL*, DIV*, REM*)  P2.3      CSR instructions  P2.4
-//   MRET                  P2.5      Xtrig (custom-0)  P2.6
+//   CSR instructions  P2.4      MRET  P2.5      Xtrig (custom-0)  P2.6
+// M instructions (P2.3) go to the multiplier or divider on the xu port.
 // WFI is a no-op, which the privileged spec allows; P2.5 keeps it so unless
 // interrupts need otherwise. FENCE is a no-op (AD9).
 //
@@ -64,7 +64,10 @@ module id_stage
   logic not_yet_supported;
   exc_t exc;
 
-  assign not_yet_supported = dec.csr || dec.mret || (dec.xu_unit != XU_NONE);
+  // M (XU_MUL, XU_DIV) is supported from P2.3; XU_FPU is never decoded before
+  // Phase 3, and Xtrig follows with the coprocessor port (P2.6).
+  assign not_yet_supported = dec.csr || dec.mret ||
+                             (dec.xu_unit == XU_FPU) || (dec.xu_unit == XU_XTRIG);
 
   always_comb begin
     exc = '{valid: 1'b0, cause: EXC_ILLEGAL_INSN, tval: '0};
@@ -116,6 +119,9 @@ module id_stage
     id_ex_o.mem_write    = dec.mem_write && !exc.valid;
     id_ex_o.mem_size     = dec.mem_size;
     id_ex_o.mem_unsigned = dec.mem_unsigned;
+    id_ex_o.xu_unit      = exc.valid ? XU_NONE : dec.xu_unit;
+    id_ex_o.xu_op        = dec.xu_op;
+    id_ex_o.xu_rm        = dec.xu_rm;
     id_ex_o.exc          = exc;
   end
 
@@ -124,12 +130,12 @@ module id_stage
   assign rs1_used_o = dec.rs1_used;
   assign rs2_used_o = dec.rs2_used;
 
-  // Decoder outputs used from later tasks (CSR P2.4, xu port P2.3/P2.6) and
-  // the no-op flags. Collected here so lint reports any other unused signal.
+  // Decoder outputs used from later tasks (CSR P2.4) and the no-op flags;
+  // result_sel is implied by xu_unit and mem_read. Collected here so lint
+  // reports any other unused signal.
   logic unused_dec;
   assign unused_dec = ^{dec.result_sel, dec.csr_read, dec.csr_write, dec.csr_op,
-                        dec.csr_use_imm, dec.csr_addr, dec.fence, dec.wfi,
-                        dec.xu_op, dec.xu_rm};
+                        dec.csr_use_imm, dec.csr_addr, dec.fence, dec.wfi};
 
 endmodule
 

@@ -14,19 +14,24 @@ Custom 5-stage in-order RV32IM + Zicsr + Zfinx core (SystemVerilog), machine mod
 | [`core_pkg`](rtl/core_pkg.sv) | P2.1 | Types, opcodes, ALU/branch/memory/CSR/xu encodings (reusing the instruction's own field bits), the `decoded_t` struct | — |
 | [`decoder`](rtl/decoder.sv) | P2.1 | Combinational decode of RV32IM, Zicsr, ECALL/EBREAK/MRET/WFI, FENCE, and `Xtrig` (ISA rules I1–I5, DYN resolved from `frm`); legality flag. Parameter `XTRIG_OP_MASK` | [`test_decoder.py`](tb/test_decoder.py) against [`rv32_ref.py`](tb/rv32_ref.py) for three masks; [`decoder_formal.sv`](formal/decoder_formal.sv) (P1–P8) |
 | [`regfile_3r1w`](rtl/regfile_3r1w.sv) | P2.1 | 32 × 32 bits, three asynchronous read ports, one write port, x0 = 0, write-first bypass | [`test_regfile_3r1w.py`](tb/test_regfile_3r1w.py); [`regfile_3r1w_formal.sv`](formal/regfile_3r1w_formal.sv) (k-induction from an arbitrary initial state) |
-| [`alu`](rtl/alu.sv) | P2.1 | The ten RV32I operations; also forms addresses, LUI/AUIPC and link values | [`test_alu.py`](tb/test_alu.py) |
+| [`alu`](rtl/alu.sv) | P2.1, P2.3 | The ten RV32I operations; also forms addresses, LUI/AUIPC and link values. One shared adder, and an `ext` input that passes the `xu` response through (P2.3, for timing) | [`test_alu.py`](tb/test_alu.py) |
 | [`branch_unit`](rtl/branch_unit.sv) | P2.1 | Branch compare, branch/JAL/JALR target, instruction-address-misaligned flag | [`test_branch_unit.py`](tb/test_branch_unit.py) |
-| [`core_pipeline`](rtl/core_pipeline.sv) | P2.2 | The 5-stage pipeline on its own: pipeline registers, stage wiring, memory, trap and RVFI ports | [`test_core_pipeline.py`](tb/test_core_pipeline.py) against [`rv32_iss.py`](tb/rv32_iss.py); [`core_pipeline_formal.sv`](formal/core_pipeline_formal.sv) (P1–P8) |
+| [`core_top`](rtl/core_top.sv) | P2.3 | The block's top: `core_pipeline`, `xu_router`, `mul_unit` and `div_unit` | [`test_core_top.py`](tb/test_core_top.py) against [`rv32_iss.py`](tb/rv32_iss.py) |
+| [`core_pipeline`](rtl/core_pipeline.sv) | P2.2, P2.3 | The 5-stage pipeline on its own: pipeline registers, stage wiring, memory, trap, `xu` and RVFI ports | [`test_core_pipeline.py`](tb/test_core_pipeline.py) against [`rv32_iss.py`](tb/rv32_iss.py), with a Python `xu` stub; [`core_pipeline_formal.sv`](formal/core_pipeline_formal.sv) (P1–P9) |
 | [`if_stage`](rtl/if_stage.sv) | P2.2 | Fetch PC, next-PC select (sequential, branch target, trap vector), instruction-memory request | through `core_pipeline` |
 | [`id_stage`](rtl/id_stage.sv) | P2.2 | Decoder, exceptions found in ID, forwarding select, ID/EX payload | through `core_pipeline` |
 | [`forward_unit`](rtl/forward_unit.sv) | P2.2 | Forwarding select for both operands, computed in ID and registered | through `core_pipeline` (formal P2) |
-| [`hazard_unit`](rtl/hazard_unit.sv) | P2.2 | Load-use stall, branch flush, trap flush and next-PC priority | through `core_pipeline` (formal P1, P7) |
+| [`hazard_unit`](rtl/hazard_unit.sv) | P2.2, P2.3 | Load-use stall, EX hold for the `xu` port, branch flush, trap flush and next-PC priority | through `core_pipeline` (formal P1, P7) |
+| [`xu_issue`](rtl/xu_issue.sv) | P2.3 | Core side of the `xu` port: request, operand-hold register (C9), EX hold until the response, kill | through `core_pipeline` and `core_top`, checked every cycle against the core rules (formal P9, `xu_port_props` in the core role) |
 | [`ex_stage`](rtl/ex_stage.sv) | P2.2 | Forwarding muxes, ALU, branch unit, misaligned-target exception | through `core_pipeline` |
 | [`mem_stage`](rtl/mem_stage.sv) | P2.2 | Byte lanes, misaligned-access exception, data-memory request, commit point (trap port) | through `core_pipeline` (formal P5, P6) |
 | [`wb_stage`](rtl/wb_stage.sv) | P2.2 | Load alignment and extension, register-file write | through `core_pipeline` |
 | [`core_rvfi`](rtl/core_rvfi.sv) | P2.2 | RVFI retirement port (`NRET = 1`), a shadow of the pipeline registers; only with `RISCV_FORMAL` | through `core_pipeline` |
+| [`xu_router`](rtl/xu_router.sv) | P2.3 | Routes the `xu` request to the unit named by `xu_unit` and muxes its response back | through `core_top` |
+| [`mul_unit`](rtl/mul_unit.sv) | P2.3 | MUL, MULH, MULHSU, MULHU on the `xu` port: four 17 × 17 signed [`mul_pipe`](../fp_lib/rtl/mul_pipe.sv) slices, latency 3 | [`test_mul_unit.py`](tb/test_mul_unit.py); [`mul_unit_formal.sv`](formal/mul_unit_formal.sv) (`xu` rules, proved) |
+| [`div_unit`](rtl/div_unit.sv) | P2.3 | DIV, DIVU, REM, REMU on the `xu` port: radix-2 restoring division, latency `WIDTH` + 3 = 35 | [`test_div_unit.py`](tb/test_div_unit.py); [`div_unit_formal.sv`](formal/div_unit_formal.sv) (`xu` rules at 32 bits, and every result at 8 bits, proved) |
 
-`core_pipeline` is the block's top until `core_top` composes it with the CSR, trap and multi-cycle units (P2.3–P2.6). The P2.1 units are instantiated in it, so its lint and synthesis cover them.
+`core_top` (P2.3) is the block's top: it composes `core_pipeline` with the multi-cycle units, and later tasks add the CSR and trap units (P2.4, P2.5) and export the coprocessor port (P2.6). Every unit is instantiated under it, so its lint and synthesis cover them. `mul_pipe` comes from [`fp_lib`](../fp_lib/README.md) (timing rule T2) and is listed in [`rtl/sources.f`](rtl/sources.f).
 
 ## Pipeline (P2.2)
 
@@ -60,13 +65,49 @@ The pipeline module can be simulated and proved with no CSR, trap or multi-cycle
 | # | Decision | Why |
 |---|---|---|
 | PD1 | `core_pipeline` is a module of its own, with the stages as combinational modules and the pipeline registers in the top | The pipeline can be verified on its own, as asked; each stage is small and readable, and later tasks add units around it instead of inside it |
-| PD2 | Until their tasks, M, CSR instructions, MRET and `Xtrig` raise illegal-instruction. WFI and FENCE are no-ops | Every instruction word has a defined behaviour, so random programs and the ISS can include all of them. Each task removes its class from `id_stage` |
+| PD2 | Until their tasks, M (until P2.3), CSR instructions, MRET and `Xtrig` raise illegal-instruction. WFI and FENCE are no-ops | Every instruction word has a defined behaviour, so random programs and the ISS can include all of them. Each task removes its class from `id_stage` |
 | PD3 | The trap is a port: the pipeline reports cause, PC and `mtval` at the commit point and takes the next PC from `trap_vector_i`. `mtval` is the word for illegal instructions, the PC for EBREAK, 0 for ECALL, and the target or address for misaligned ones (as Spike does) | Keeps CSR state out of the pipeline. The trap unit (P2.5) only has to write `mepc`/`mcause`/`mtval` and drive `mtvec` |
 | PD4 | The instruction memory must hold its read data while `imem_req_o` is low | A stalled ID keeps its instruction with no 33-bit hold register; BRAM read enables behave this way |
 | PD5 | The forwarding select is computed in ID and registered in ID/EX | Timing rule T6 (selects of wide muxes from registers). It removes the rd/rs comparators from in front of the EX muxes; results are unchanged |
 | PD6 | RVFI comes from a shadow tracker (`core_rvfi`) loaded with the pipeline's own stage enables | A normal build carries none of the RVFI state, and the pipeline registers hold only what the hardware needs |
 
 **Timing proxy result (ECP5, `make timing`).** 83.0 MHz with seed 1 (81–84 MHz over three seeds) against the 75 MHz proxy target (AD6, proposed). About 2100 LUT4 and 710 flip-flops in the wrapper. The first version forwarded load data from WB (1-bubble load-use) and reached only 66–69 MHz: BRAM output, load alignment, forwarding mux, ALU carry chain and result mux made one path deeper than timing rule T1 allows. Load data now reaches readers only through the register file ([architecture spec AD10](../doc/architecture_spec.md#12-architecture-decisions)), and `forward_unit` forwards ALU results only.
+
+## Multiplier, divider and EX hold (P2.3)
+
+```
+   core_pipeline                                   core_top
+  ┌────────────────────────────────────┐   ┌───────────────────────────────────┐
+  │ EX ── xu_issue ── req (op, a, b) ──┼──►│ xu_router ──► mul_unit (L = 3)    │
+  │  ▲      │  hold ◄─ wait            │   │     │     └─► div_unit (L = 35)   │
+  │  └ ALU ext ◄──── rsp_data ─────────┼◄──┤ ◄───┘  response muxed by xu_unit  │
+  │  hazard_unit: hold EX, stall IF/ID │   └───────────────────────────────────┘
+  └────────────────────────────────────┘
+```
+
+An M instruction is decoded in ID with `xu_unit` = MUL or DIV. In its first cycle in EX, `xu_issue` puts the forwarded operands on the request bus and into the operand-hold register, and raises `req_valid`. EX then holds, and IF and ID hold behind it, until the response handshake: bubbles go to MEM, and the forwarding sources drain, which is why the request bus is driven from the hold register after the issue cycle (rule C9). In the response cycle the result enters the ALU's `ext` input, the instruction moves to MEM, and a dependent instruction takes it by normal forwarding with no extra stall. A trap at the commit point kills the operation (`kill`); the trap unit (P2.5) will add interrupts, which kill an operation in flight.
+
+**Timing.** EX occupancy is L + 1 cycles, so a multiply costs 3 cycles of stall and a divide 35. These gaps are checked exactly in simulation (`test_core_top`) and bounded formally (P7, with the stub's L_MAX).
+
+**`mul_unit`.** The operands are extended to 33 bits by the operation's signedness and split as a = 2¹⁶ a_H + a_L (a_L the unsigned low 16 bits, a_H the signed high 17 bits). Four 17 × 17 signed `mul_pipe` slices (two stages each) form the partial products; a_L b_L and 2³² a_H b_H share no bits, so they are concatenated, and the two middle products are added to them with one carry-save step and one 48-bit add. MULH, MULHSU and MULHU take the high word, MUL the low one.
+
+**`div_unit`.** One quotient bit per cycle on the magnitudes (PREP, 32 × ITER, FINISH), then the signs. Division by zero and the signed overflow come out of the same steps, with no special-case logic (the comment in [`div_unit.sv`](rtl/div_unit.sv) shows why).
+
+**Timing proxy result (ECP5, `make timing` on `core_top`).** 83.8 MHz with seed 1 (80–86 MHz over four seeds), 4 DSP multipliers, about 2800 LUT4 and 1200 flip-flops in the wrapper. A first version selected the `xu` response with a 2:1 mux after the ALU result and reached only 67–71 MHz. Experiments showed that this mux, on the forwarding → adder → `ex_mem` path, cost about 10 MHz, and the units' extra area about 6 MHz. The ALU now shares one adder between ADD, SUB, SLT and SLTU, its sum reaches the result through a single 2:1 mux, and the `xu` response joins the other early results (logic, shifts) ahead of it ([`alu.sv`](rtl/alu.sv)). Registering the request one cycle later, to take the unit inputs off the forwarding net, gave nothing (74–76 MHz) and was not kept. The unit paths themselves are far from critical: on their own, the 17 × 17 split with a 3-input add reached 134–136 MHz.
+
+**Design decisions (proposed, for confirmation).**
+
+| # | Decision | Why |
+|---|---|---|
+| MD1 | `core_top` composes `core_pipeline` with the units; `xu_router` routes the one `xu` port by `xu_unit`. The pipeline keeps a single `xu` port | The pipeline stays verifiable against one stub (PD1, P2 of the architecture); the FPU (Phase 3) and `Xtrig` (P2.6) add a router entry, not new pipeline ports |
+| MD2 | `mul_unit` uses four 17 × 17 signed `mul_pipe` slices (2 stages) and a carry-save add, latency 3. `mul_pipe` was brought forward from `fp_lib` build step 1 | Timing rules T1 and T2: each partial product fits one DSP slice on ECP5 and AMD 7-series. A single 33 × 33 product reached only 84 MHz on its own; the split reaches 134–136 MHz |
+| MD3 | `div_unit` divides at 1 bit per cycle, latency fixed at 35, with no early-out for small operands | The simplest form that can be proved for every input at a reduced width; a fixed latency keeps the timing checks exact. Early-out or 2 bits per cycle can come later behind the same port if benchmarks call for it |
+| MD4 | The request is issued in the instruction's first EX cycle with the forwarded operands, then driven from the operand-hold register; EX holds until the response handshake | No cycle lost at issue; the hold register is the one rule C9 already requires. Interlock on the result needs no extra hardware (architecture spec §5.1) |
+| MD5 | The `xu` response enters through the ALU's `ext` input rather than a mux after the ALU, and the ALU shares one adder | Measured: the mux after the ALU cost about 10 MHz; with this structure `core_top` meets the proxy target with the same margin as P2.2 |
+| MD6 | The pipeline tests and proofs use a stub on the `xu` port (a Python model in cocotb, free inputs constrained by the X rules in formal); the RTL `xu_stub` stays in P2.6 | The pipeline is verified for every latency and back-pressure the rules allow (1–12 cycles in simulation, 1–3 in BMC), not just 3 and 35 |
+| MD7 | C6 and X9 apply from the second cycle of a reset (coprocessor interface v0.92) | Reset is synchronous, so the first reset cycle cannot already show the reset values. Found by the unit proofs with a reset during an operation |
+| MD8 | The pipeline BMC uses Bitwuzla instead of Yices | With the `xu` port the Yices run grew from minutes to over an hour; Bitwuzla checks depth 16 in about 100 s. Depth 20 does not finish in 500 s with either Bitwuzla or Boolector |
+| MD9 | `rsp_flags` from the units is not routed into the pipeline yet; riscv-formal with ALTOPS (build step 4) is left to P2.9 | Integer units return 0 flags; `fflags` accrual arrives with `fcsr` (P2.4 and Phase 3). The riscv-formal checks need the CSR and trap units of P2.4–P2.5 |
 
 ## Decode decisions
 
@@ -90,13 +131,19 @@ COCOTB_TEST_FILTER=random_programs make -C risc_v_core sim    # pipeline random 
 | Check | Coverage |
 |---|---|
 | `test_decoder.py`, run for `XTRIG_OP_MASK` = all ops, none, and no asin/acos | Every instruction with 2000 random encodings each; rd/rs1 = x0 cases; 37 known-illegal encodings; 170 000 random words (uniform, and per major opcode with defined `funct7` values favoured); all 16 384 combinations of `Xtrig` `funct7` × `rm` × `frm` × (`rs2` = 0 or not) |
-| `test_alu.py` | Every op on all corner pairs, every shift amount with junk upper bits, 20 000 random pairs per op, comparisons across the sign boundary |
+| `test_alu.py` | Every op on all corner pairs, every shift amount with junk upper bits, 20 000 random pairs per op, comparisons across the sign boundary; with `ext_sel_i` high, `ext_i` is the result for every op (bit 0 included for SLT/SLTU) |
 | `test_branch_unit.py` | Every comparison on all corner pairs, 50 000 random branches/jumps/non-transfers, JALR bit-0 clearing, address wrap |
 | `test_regfile_3r1w.py` | Write/read of every register, x0, same-cycle bypass on each port, 20 000 random cycles |
 | `decoder_formal.sv` | For every 32-bit word and `frm`: illegal ⇒ no effect, x0 never written, one instruction class at most, `Xtrig` requests meet interface rule C4, integer xu ops well formed, compressed words illegal, result source matches class, `rs2_used` only where rs2 is a source |
 | `regfile_3r1w_formal.sv` | x0 reads 0 and every register reads back its last write (with bypass), proved by induction from an arbitrary initial state |
-| `test_core_pipeline.py` | Lock-step against [`rv32_iss.py`](tb/rv32_iss.py) on every RVFI field of every retirement (operand values after forwarding, results, next PC, memory accesses, traps), the trap port on every trap, the exact cycle gap between retirements (1; 3 for a reader right after a load, 2 one instruction later; 3 after a taken transfer; 4 after a trap), aligned fetch addresses, and the final data memory. Directed tests: forwarding at distances 1–3 on each operand, load-use for every load size and every consumer kind, at distances 1 and 2, with the stall cancelled by an overwrite in between, every branch condition taken and not taken, JAL/JALR, back-to-back transfers, a loop, every exception, a fixed trap vector with `rvfi_intr`. 60 random programs of 400 instructions with every instruction class, including illegal and not-yet-supported words, misaligned accesses and targets (about 22 000 retirements, 2 400 taken transfers, 1 200 traps, 200 two-bubble and 145 one-bubble load-use stalls per run) |
-| `core_pipeline_formal.sv` | BMC from reset to depth 16 for any instruction stream (P1–P8): pc continuity across stalls and flushes, register values read equal the last value written (symbolic register, so forwarding and stalls for every register), fetched words reach retirement unchanged, trap port and vector, memory accesses only from committing instructions, bounded retirement gaps, aligned fetches. Cover: load-use at distances 1 and 2, taken transfer, trap, store, forwarding at distances 1 and 2 |
+| `test_core_pipeline.py` | Lock-step against [`rv32_iss.py`](tb/rv32_iss.py) on every RVFI field of every retirement (operand values after forwarding, results, next PC, memory accesses, traps), the trap port on every trap, the exact cycle gap between retirements (1; 3 for a reader right after a load, 2 one instruction later; 3 after a taken transfer; 4 after a trap), aligned fetch addresses, and the final data memory. Directed tests: forwarding at distances 1–3 on each operand, load-use for every load size and every consumer kind, at distances 1 and 2, with the stall cancelled by an overwrite in between, every branch condition taken and not taken, JAL/JALR, back-to-back transfers, a loop, every exception, a fixed trap vector with `rvfi_intr`. With the `xu` stub (P2.3): M results forwarded at every distance and into stores, branches and loads; operands held while the forwarding sources drain; back-to-back M instructions; M instructions killed by an older trap and squashed by taken transfers; every cycle of the port is checked against the core rules (C1, C3, C4, C6, C7, C9) and every request's unit, operation and operand values against the ISS. 60 random programs of 400 instructions with every instruction class, including illegal and not-yet-supported words, misaligned accesses and targets (about 22 000 retirements, 2 400 taken transfers, 1 200 traps, 200 two-bubble and 145 one-bubble load-use stalls per run), 10 % of them M instructions on a stub with random latency (1–12) and request back-pressure (about 1 700 `xu` operations, 600 back-pressure cycles and 90 kills per run) |
+| `core_pipeline_formal.sv` | BMC from reset to depth 16 for any instruction stream (P1–P8): pc continuity across stalls and flushes, register values read equal the last value written (symbolic register, so forwarding and stalls for every register), fetched words reach retirement unchanged, trap port and vector, memory accesses only from committing instructions, bounded retirement gaps, aligned fetches. Cover: load-use at distances 1 and 2, taken transfer, trap, store, forwarding at distances 1 and 2. From P2.3 the `xu` port has free inputs constrained by rules X1–X10 (latency 1–3, back-pressure up to 1 cycle), the core's rules C1, C3, C4, C6, C7 and C9 are asserted (`xu_port_props`, core role), P7 allows for the wait, and P9 checks the plumbing: only M instructions issue, to the right unit, and each retired M instruction has the operands of its request and the data of its response. Cover adds an M instruction after back-pressure, its result forwarded at distance 1, a kill, and the longest latency. Engine: Bitwuzla (MD8) |
+| `test_mul_unit.py` | On its own `xu` port, with every cycle checked against the port rules (C1, C3, C4, C6, C7 of the driver; X1, X3–X10 of the unit), exact latency 3, X7 and zero flags: every op on all corner pairs back to back, operands around the 16/17-bit split and carry chain (6 000), 20 000 random operations with random gaps and back-pressure, random kills in every state (about 3 700 results and 1 300 kills) |
+| `test_div_unit.py` | The same port checks with exact latency 35: corner pairs, division by zero and overflow for every op, quotients of every bit length, remainders at the divisor boundary, powers of two (about 1 500), 3 000 random operations, random kills in every state |
+| `test_core_top.py` | The pipeline harness on the real units, with the exact gap of 3 (MUL) or 35 (DIV) cycles: every M instruction on all corner pairs with forwarded operands and results, the `xu` hazard program, kills and squashes, 40 random M-heavy programs of 300 instructions |
+| `mul_unit_formal.sv` | Unit rules X1, X3, X4, X6–X10 asserted with the core rules assumed (`xu_port_props`, unit role; X5 follows, C2/C5 and X12/X13 are structural), and the latency exactly 3; proved by k-induction. Cover: a response after back-pressure, a back-to-back request, a kill in flight. The product itself is checked in simulation (multipliers are outside what SAT handles well) |
+| `div_unit_formal.sv` | The same unit rules and the latency exactly 35, proved at 32 bits; at 8 bits also every quotient and remainder against `/` and `%` with the M special cases, for every input (k-induction). Cover: a response after back-pressure, a back-to-back request, a kill during the iterations, division by zero and signed overflow answered |
+| [`fp_lib` `test_mul_pipe.py`](../fp_lib/tb/test_mul_pipe.py) | `mul_pipe` for 17 × 17 signed (the `mul_unit` slice), 24 × 24 unsigned and 25 × 18 signed: corner and 20 000 random products, exact latency, flush |
 
 ### Mutation checks
 
@@ -135,3 +182,22 @@ Pipeline mutations (P2.2, 2026-12-20, re-run after AD10), each run against `test
 | Load-use stall on an unused rs2 field (an unnecessary stall) | `random_programs` (cycle-exact timing check) |
 
 Not clearing `rd_we` in ID for an instruction that traps there is an equivalent mutant: MEM clears it for every trapping instruction, and anything that could forward from it is squashed by the same trap.
+
+Multiplier, divider and `xu` port mutations (P2.3, 2026-12-25), each run against the unit or pipeline tests named, and against the formal job where one applies:
+
+| Mutation | Caught by |
+|---|---|
+| Carry-save carries not shifted left | `test_mul_unit` (every test) |
+| A middle partial product zero-extended instead of sign-extended | `test_mul_unit` (every test) |
+| MULHSU treats rs2 as signed | `test_mul_unit`, `test_core_top` (`m_corners`, `m_hazards`, `random_programs`) |
+| Quotient negated on division by zero (no `b ≠ 0` gate) | `test_div_unit`, `div_unit_formal` prove8 |
+| Remainder takes the quotient's sign | `test_div_unit`, `div_unit_formal` prove8 |
+| Divider ignores `kill` | `test_div_unit` (`kills`), `div_unit_formal` prove32 |
+| No operand hold: request bus always carries the forwarded values | `test_core_pipeline` (`xu_operand_hold` and the other M tests), formal (C9, P9) |
+| `req_valid` not dropped in a kill cycle | `test_core_pipeline` (`xu_squashed`, `random_programs`), formal (C7) |
+| IF and ID not stalled while EX waits | `test_core_pipeline` (M tests, `random_programs`), formal |
+| EX keeps holding when a trap flushes it | `test_core_pipeline` (`xu_squashed`, `random_programs`), formal |
+| ALU `ext` does not override ADD/SUB | `test_alu` (`ext_passthrough`), `test_core_pipeline` (M tests) |
+| SLT/SLTU bit 0 overrides `ext` | `test_alu` (`ext_passthrough`), `test_core_top` (`random_programs`) |
+
+Not dropping `rsp_ready` in a kill cycle is an equivalent mutant today: a kill reaches EX only in the issue cycle, before the request handshake, when `rsp_ready` is low anyway. It becomes observable when interrupts kill an operation in flight (P2.5), and the C7 checks (formal and `XuProtocolChecker`) will then catch it.

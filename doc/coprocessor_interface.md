@@ -1,6 +1,6 @@
 # Coprocessor Interface Specification
 
-**Version:** 0.91 (draft for review; frozen at Gate G2)
+**Version:** 0.92 (draft for review; frozen at Gate G2)
 **Task:** P1.2 of the [execution plan](execution_plan.md)
 **Related:** [xtrig_isa_spec.md](xtrig_isa_spec.md) (what the instructions do), [architecture_spec.md](architecture_spec.md) §5 (core) and §7 (coprocessor)
 
@@ -143,6 +143,8 @@ C5 is stricter than the general handshake rule, which allows ready to depend on 
 |---|---|
 | X9 | While `rst_i` is high, and in the first cycle after it, `rsp_valid_o` is low. After reset the coprocessor is idle |
 | C6 | `req_valid_i` is low while `rst_i` is high |
+
+Reset is synchronous (coding style), so a registered output only takes its reset value at the first clock edge with `rst_i` high. C6 and X9 therefore apply from the second cycle of a reset onwards: in the first cycle in which `rst_i` is high, `req_valid_i` and `rsp_valid_o` may still show the state from before the reset. The checkers (§8) encode the rules this way, and a reset may start at any cycle, including during an operation.
 
 ### 4.4 Kill
 
@@ -335,3 +337,4 @@ A non-blocking core (backlog, after the MVP) would need IDs and probably a commi
 |---|---|---|
 | 0.9 | 2026-12-13 | First draft for review (P1.2) |
 | 0.91 | 2026-12-20 | §3, ID row: a load-use dependency stalls two cycles (architecture spec AD10) |
+| 0.92 | 2026-12-25 | §4.3: C6 and X9 apply from the second cycle of a reset, as a synchronous reset requires (found by the P2.3 unit proofs with a reset during an operation) |

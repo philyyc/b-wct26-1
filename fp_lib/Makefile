@@ -5,5 +5,9 @@
 
 BLOCK := fp_lib
 TOP   := fp_lib_top
+# Until fp_lib_top exists (with the other primitives, before the FPU), the one
+# module so far is linted and synthesised on its own. mul_pipe was brought
+# forward from build step 1 for the multiplier (P2.3).
+TOPS  := mul_pipe
 
 include ../mk/hdl.mk

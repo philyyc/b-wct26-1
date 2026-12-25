@@ -1,6 +1,6 @@
 # System Architecture Specification
 
-**Version:** 0.94 (draft for review; frozen at Gate G2)
+**Version:** 0.95 (draft for review; frozen at Gate G2)
 **Task:** P1.1 of the [execution plan](execution_plan.md), together with [xtrig_isa_spec.md](xtrig_isa_spec.md)
 **Scope:** the RV32IM + Zicsr + Zfinx core, its FPU, the `Xtrig` coprocessor and the rules that keep all three timeable and verifiable
 
@@ -103,7 +103,7 @@ The FP primitives are shared at **source** level: the FPU and the coprocessor ea
 | MEM | Data BRAM access, load/store misalignment and access-fault checks. **Commit point:** a trap is taken when its instruction reaches here | Misaligned accesses trap (no hardware support), matching `RISCV_FORMAL_ALIGNED_MEM` |
 | WB | Register write, `fflags` accrual, `minstret`, RVFI output | |
 
-Forwarding runs from EX/MEM and MEM/WB to the three EX operands. A load followed by a dependent instruction stalls for one cycle. A multi-cycle result appears at the EX output when its unit responds, so it forwards like an ALU result. **The interlock on coprocessor results (D4) is therefore a consequence of holding EX. It needs no separate hardware.**
+Forwarding runs from EX/MEM and MEM/WB to the three EX operands. Load data is not forwarded (AD10): it reaches a dependent instruction through the register file's write-first bypass, so a dependent instruction right after a load stalls for two cycles, and one with a single instruction in between stalls for one. A multi-cycle result appears at the EX output when its unit responds, so it forwards like an ALU result. **The interlock on coprocessor results (D4) is therefore a consequence of holding EX. It needs no separate hardware.**
 
 ### 5.2 Register file
 
@@ -231,7 +231,9 @@ The design target is **100 MHz on an AMD 7-series device (speed grade −1)**. U
 | T5 | **Iterative by default** (P3). Unrolling is a parameter, and its timing cost is measured rather than assumed |
 | T6 | Control signals with high fan-out (stage enables, mux selects for wide datapaths) come from registers, not from deep decode logic |
 
-**Proxy check (`make timing`, to be added in P2).** For each block's top level it runs Yosys `synth_ecp5` and `nextpnr-ecp5` (both in the installed OSS CAD Suite) and reports Fmax and the critical path. ECP5 fabric is slower than Artix-7, so the proxy target starts at **≥ 75 MHz** and is recalibrated once Vivado results exist. CI runs it and fails a block that falls below the target. This catches the MEng failure mode, one long path that limits the whole design, on the commit that introduces it.
+**Proxy check (`make timing`, added in P2.2).** For each block's top level it runs Yosys `synth_ecp5` and `nextpnr-ecp5` (both in the installed OSS CAD Suite) and reports Fmax and the critical path. ECP5 fabric is slower than Artix-7, so the proxy target starts at **≥ 75 MHz** and is recalibrated once Vivado results exist. CI runs it and fails a block that falls below the target. This catches the MEng failure mode, one long path that limits the whole design, on the commit that introduces it.
+
+First result (P2.2, 2026-12-20): with load data forwarded from WB to EX (a 1-cycle load-use penalty), `core_pipeline` reached 67.8 MHz on ECP5. The critical path ran from the BRAM output through load alignment, the forwarding mux, the ALU carry chain and the result mux, which is deeper than T1 allows. With load data taken off the forwarding path (AD10) it reaches 81–84 MHz over three placement seeds, and CI runs the check from P2.2 on.
 
 ## 10. Verification architecture
 
@@ -300,7 +302,7 @@ Steps 2–5 (core) and 6–8 (coprocessor) can run in parallel after G2, as the 
 
 ## 12. Architecture decisions
 
-AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8 and AD9 on 2026-12-20. AD4, AD6 and AD7 are proposed and are confirmed or changed at G2.
+AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8, AD9 and AD10 on 2026-12-20. AD4, AD6 and AD7 are proposed and are confirmed or changed at G2.
 
 | # | Decision | Status | Alternative | Why this one |
 |---|---|---|---|---|
@@ -313,6 +315,7 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8 and AD9 on 2026-12-2
 | AD7 | The core decodes `Xtrig` legality from `XTRIG_OP_MASK` (no `accept` handshake) | Proposed | XIF-style `accept` from the coprocessor | Keeps every trap in ID and removes a combinational path across the interface |
 | AD8 | The core decoder handles `custom-0` from P2.1: ISA rules I1–I5 against `XTRIG_OP_MASK`, and DYN resolved from `frm` at decode. It follows ISA spec v0.93 and AD7. If G2 changes the encodings, the rules or AD7, the decoder, its reference model (`risc_v_core/tb/rv32_ref.py`) and its tests change with it | **Confirmed** 2026-12-20 | Decode `custom-0` only in P2.6, with the coprocessor port | The rules are fixed at the ISA level and cost a few gates. Verifying them with the rest of the decoder, exhaustively over `funct7` × `rm` × `frm` and formally for interface rule C4, leaves P2.6 with issue, hold and writeback only |
 | AD9 | FENCE.I is an illegal instruction: Zifencei is not implemented. FENCE is a no-op | **Confirmed** 2026-12-20 | Implement FENCE.I as a pipeline flush | Plan D3 does not include Zifencei, and there are no caches and no self-modifying code. It matches Spike run with `--isa=rv32im_zicsr_zfinx`, the reference for RISCOF and co-simulation, so the two cannot disagree. Adding Zifencei later is a decoder change plus a flush |
+| AD10 | Load data is never forwarded. A load result reaches later instructions only through the register-file bypass: 2 bubbles for a dependent instruction right after the load, 1 with one instruction in between | **Confirmed** 2026-12-20 | Forward load data from WB to EX (1-bubble load-use) | With a synchronous data memory, forwarding puts BRAM output, load alignment, the forwarding mux and the ALU carry chain in one cycle, breaking T1. Measured on the ECP5 proxy: 66–69 MHz with forwarding, 81–84 MHz without, while the extra bubble costs only dependent instructions that a compiler can usually schedule apart |
 
 ## 13. References
 
@@ -336,3 +339,4 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8 and AD9 on 2026-12-2
 | 0.92 | 2026-12-13 | §5.3 now summarises the `xu` port and refers to coprocessor_interface.md for its rules |
 | 0.93 | 2026-12-19 | §7.1 units updated with the Phase 1 model results: quarter-turn range reduction with a fast path, exponent-scaled CORDIC, polynomial ROM sizes and segment-0 form, `fx_divsqrt` uses, front-end constants and small arguments rounded by `fp_round`; `atan2` small-ratio rule in `fx_divsqrt`; asin/acos method fixed at G1 |
 | 0.94 | 2026-12-20 | §12: AD8 (`Xtrig` decode in the core decoder from P2.1) and AD9 (FENCE.I illegal, no Zifencei) added and confirmed |
+| 0.95 | 2026-12-20 | §5.1 and §12: AD10 (no load-data forwarding, 2-cycle load-use) added and confirmed. §9: first `make timing` results |

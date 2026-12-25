@@ -8,7 +8,7 @@ HDL_DIRS := verification/hello_world fp_lib risc_v_core coprocessor integration
 
 MAKEFLAGS += --no-print-directory
 
-.PHONY: help all model lint sim formal synth sw sw-run fpga compat check-env clean
+.PHONY: help all model lint sim formal synth timing sw sw-run fpga compat check-env clean
 
 help:
 	@echo "B-WCT26-1 build targets"
@@ -18,6 +18,7 @@ help:
 	@echo "  make sim        cocotb tests on Verilator (WAVES=1 records a VCD)"
 	@echo "  make formal     SymbiYosys proofs and cover checks"
 	@echo "  make synth      Yosys synthesis check (generic cells) via yosys-slang"
+	@echo "  make timing     ECP5 place-and-route proxy: Fmax against TIMING_MHZ"
 	@echo "  make all        model, lint, sim, formal and synth: the checks CI runs"
 	@echo "  make sw         build the bare-metal programs in software/tests"
 	@echo "  make sw-run     build them and run each on Spike"
@@ -42,7 +43,7 @@ model:
 	@mkdir -p coprocessor/build/model
 	$(PYTHON) -m pytest $(PYTEST_FLAGS) --junitxml=coprocessor/build/model/junit.xml $(MODEL_TESTS)
 
-lint sim formal synth:
+lint sim formal synth timing:
 	@for d in $(HDL_DIRS); do $(MAKE) -C $$d $@ || exit 1; done
 
 sw sw-run:

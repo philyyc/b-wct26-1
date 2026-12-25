@@ -1,6 +1,6 @@
 # Coprocessor Interface Specification
 
-**Version:** 0.9 (draft for review; frozen at Gate G2)
+**Version:** 0.91 (draft for review; frozen at Gate G2)
 **Task:** P1.2 of the [execution plan](execution_plan.md)
 **Related:** [xtrig_isa_spec.md](xtrig_isa_spec.md) (what the instructions do), [architecture_spec.md](architecture_spec.md) §5 (core) and §7 (coprocessor)
 
@@ -97,7 +97,7 @@ The coprocessor needs only values, so the core does all instruction handling. Th
 
 | Stage | Core action |
 |---|---|
-| **ID** | Decode `custom-0`. Check ISA rules I1–I5 against `XTRIG_OP_MASK`, the `rs2` field and `rm`. An illegal instruction gets a trap marker and never issues. Resolve `rm`: DYN takes `fcsr.frm`, which is stable because CSR instructions serialise (architecture spec §5.4). Read `rs1` and `rs2` from the register file. For unary operations `rs2` is `x0`, which reads 0 and never causes a hazard. Detect hazards as for any R-type instruction: forwarding covers ALU, multi-cycle and `Xtrig` results, and a load-use dependency stalls one cycle |
+| **ID** | Decode `custom-0`. Check ISA rules I1–I5 against `XTRIG_OP_MASK`, the `rs2` field and `rm`. An illegal instruction gets a trap marker and never issues. Resolve `rm`: DYN takes `fcsr.frm`, which is stable because CSR instructions serialise (architecture spec §5.4). Read `rs1` and `rs2` from the register file. For unary operations `rs2` is `x0`, which reads 0 and never causes a hazard. Detect hazards as for any R-type instruction: forwarding covers ALU, multi-cycle and `Xtrig` results; load data is not forwarded, so a dependent instruction right after a load stalls two cycles (architecture spec AD10) |
 | **EX, issue cycle** | Select the operand values through the normal forwarding muxes (the latest values in program order). Drive them onto `req_a_i` and `req_b_i`, drive `req_op_i` and `req_rm_i`, raise `req_valid_i` (unless `kill_i`, C7), and **capture the forwarded operands into an operand-hold register** |
 | **EX, waiting** | Hold IF, ID and EX. Send bubbles into MEM. Drive the request fields from the operand-hold register, because the forwarding sources in MEM and WB drain while EX waits. Keep `req_valid_i` high until the request handshake, then low. Hold `rsp_ready_i` high |
 | **EX, response cycle** | On the response handshake, put `rsp_data_o` into the EX/MEM register as the instruction's result, together with `rsp_flags_o`. EX is released, and the next instruction enters EX in the following cycle. A dependent instruction gets the result through EX/MEM forwarding, with no extra stall |
@@ -334,3 +334,4 @@ A non-blocking core (backlog, after the MVP) would need IDs and probably a commi
 | Version | Date | Change |
 |---|---|---|
 | 0.9 | 2026-12-13 | First draft for review (P1.2) |
+| 0.91 | 2026-12-20 | §3, ID row: a load-use dependency stalls two cycles (architecture spec AD10) |

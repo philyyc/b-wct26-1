@@ -1,0 +1,339 @@
+// Formal harness for core_pipeline (task P2.2). Run with `make formal`.
+//
+// The pipeline is checked on its own, through its RVFI port (built with
+// RISCV_FORMAL), by bounded model checking from reset. The instruction stream,
+// the load data and the trap vector are unconstrained: every instruction word,
+// legal or not, can appear at every fetch. The register file and every
+// pipeline payload start in an arbitrary state; only the valid bits are reset.
+// What each instruction computes is not checked here (riscv-formal, P2.9);
+// these properties check the pipeline's plumbing for any program.
+//
+// Environment assumptions:
+//   A1  Reset in the first cycle.
+//   A2  Instruction memory: imem_rdata_i holds while imem_req_o was low; and
+//       the word fetched from the symbolic address f_addr is always f_word.
+//   A3  f_reg, f_addr and f_word are constants (free inputs held constant;
+//       not anyconst, tool issue TI1). f_reg != x0.
+//   A4  trap_vector_i is 4-byte aligned (mtvec base).
+//
+// Properties:
+//   P1  pc_fwd: each retirement's pc_rdata equals the previous retirement's
+//       pc_wdata. No instruction is lost or duplicated by a stall, branch
+//       flush or trap flush.
+//   P2  reg: every value read from f_reg (rvfi_rs1/rs2_rdata) equals the last
+//       value retired to f_reg, or, before any write, the first value read.
+//       Because f_reg is arbitrary, this covers forwarding from MEM and WB,
+//       the register-file bypass and the load-use stall for every register.
+//   P3  fetch: an instruction retired from f_addr is f_word. Because f_addr
+//       is arbitrary, the fetch path (stall hold, flush) delivers the right
+//       word for every address.
+//   P4  order counts retirements from 0; rd_wdata is 0 when rd_addr is 0;
+//       a trapped instruction writes no register and makes no memory access.
+//   P5  trap_o in a cycle <=> the next retirement is trapped, and it reports
+//       the PC that trap_pc_o gave. pc_wdata of a trap is the trap vector.
+//       trap_cause_o is one of the six causes the pipeline raises, and
+//       trap_tval_o is the word (illegal), the PC (EBREAK), 0 (ECALL) or a
+//       misaligned target/address. The retirement after a trap has rvfi_intr.
+//   P6  A data-memory request is made only by an instruction that retires in
+//       the next cycle without trapping, and RVFI reports that same access
+//       (read data included).
+//       So no squashed instruction ever reaches memory.
+//   P7  Liveness: the first instruction retires within 6 cycles of reset,
+//       and then one retires at least every 4 cycles (trap: 4, taken
+//       transfer: 3, reader right after a load: 3).
+//   P8  Every fetch address is 4-byte aligned, including fetches on a path
+//       that is later squashed (a misaligned jump target traps, it is never
+//       fetched).
+//
+// Cover: a load-use stall right after the load (2 bubbles) and one
+// instruction later (1 bubble), a taken transfer, a trap, a store, a value
+// read from f_reg forwarded at distance 1 and 2, all within the depth.
+
+`default_nettype none
+
+module core_pipeline_formal
+  import core_pkg::*;
+(
+  input logic       clk_i,
+  input logic       rst_i,
+  input word_t      imem_rdata_i,
+  input word_t      dmem_rdata_i,
+  input word_t      trap_vector_i,
+  input reg_addr_t  f_reg,
+  input word_t      f_addr,
+  input word_t      f_word
+);
+
+  logic        imem_req;
+  word_t       imem_addr;
+  logic        dmem_req;
+  logic        dmem_we;
+  logic [3:0]  dmem_be;
+  word_t       dmem_addr;
+  word_t       dmem_wdata;
+  logic        trap;
+  exc_cause_e  trap_cause;
+  word_t       trap_pc;
+  word_t       trap_tval;
+
+  logic        rvfi_valid;
+  logic [63:0] rvfi_order;
+  word_t       rvfi_insn;
+  logic        rvfi_trap;
+  logic        rvfi_halt;
+  logic        rvfi_intr;
+  logic [1:0]  rvfi_mode;
+  logic [1:0]  rvfi_ixl;
+  reg_addr_t   rvfi_rs1_addr;
+  reg_addr_t   rvfi_rs2_addr;
+  word_t       rvfi_rs1_rdata;
+  word_t       rvfi_rs2_rdata;
+  reg_addr_t   rvfi_rd_addr;
+  word_t       rvfi_rd_wdata;
+  word_t       rvfi_pc_rdata;
+  word_t       rvfi_pc_wdata;
+  word_t       rvfi_mem_addr;
+  logic [3:0]  rvfi_mem_rmask;
+  logic [3:0]  rvfi_mem_wmask;
+  word_t       rvfi_mem_rdata;
+  word_t       rvfi_mem_wdata;
+
+  core_pipeline u_dut (
+    .clk_i            (clk_i),
+    .rst_i            (rst_i),
+    .imem_req_o       (imem_req),
+    .imem_addr_o      (imem_addr),
+    .imem_rdata_i     (imem_rdata_i),
+    .dmem_req_o       (dmem_req),
+    .dmem_we_o        (dmem_we),
+    .dmem_be_o        (dmem_be),
+    .dmem_addr_o      (dmem_addr),
+    .dmem_wdata_o     (dmem_wdata),
+    .dmem_rdata_i     (dmem_rdata_i),
+    .trap_o           (trap),
+    .trap_cause_o     (trap_cause),
+    .trap_pc_o        (trap_pc),
+    .trap_tval_o      (trap_tval),
+    .trap_vector_i    (trap_vector_i),
+    .rvfi_valid_o     (rvfi_valid),
+    .rvfi_order_o     (rvfi_order),
+    .rvfi_insn_o      (rvfi_insn),
+    .rvfi_trap_o      (rvfi_trap),
+    .rvfi_halt_o      (rvfi_halt),
+    .rvfi_intr_o      (rvfi_intr),
+    .rvfi_mode_o      (rvfi_mode),
+    .rvfi_ixl_o       (rvfi_ixl),
+    .rvfi_rs1_addr_o  (rvfi_rs1_addr),
+    .rvfi_rs2_addr_o  (rvfi_rs2_addr),
+    .rvfi_rs1_rdata_o (rvfi_rs1_rdata),
+    .rvfi_rs2_rdata_o (rvfi_rs2_rdata),
+    .rvfi_rd_addr_o   (rvfi_rd_addr),
+    .rvfi_rd_wdata_o  (rvfi_rd_wdata),
+    .rvfi_pc_rdata_o  (rvfi_pc_rdata),
+    .rvfi_pc_wdata_o  (rvfi_pc_wdata),
+    .rvfi_mem_addr_o  (rvfi_mem_addr),
+    .rvfi_mem_rmask_o (rvfi_mem_rmask),
+    .rvfi_mem_wmask_o (rvfi_mem_wmask),
+    .rvfi_mem_rdata_o (rvfi_mem_rdata),
+    .rvfi_mem_wdata_o (rvfi_mem_wdata)
+  );
+
+`ifdef FORMAL
+  logic f_past_valid;
+  initial f_past_valid = 1'b0;
+  always @(posedge clk_i) f_past_valid <= 1'b1;
+
+  // ---- Assumptions --------------------------------------------------------------------
+
+  always @(posedge clk_i) begin
+    if (!f_past_valid) assume (rst_i);                                  // A1
+    if (f_past_valid) begin
+      if (!$past(imem_req)) assume (imem_rdata_i == $past(imem_rdata_i));  // A2
+      if ($past(imem_req) && $past(imem_addr) == f_addr) assume (imem_rdata_i == f_word);
+      assume (f_reg == $past(f_reg));                                    // A3
+      assume (f_addr == $past(f_addr));
+      assume (f_word == $past(f_word));
+    end
+  end
+
+  always_comb begin
+    assume (f_reg != '0);                                                // A3
+    assume (trap_vector_i[1:0] == 2'b00);                                // A4
+  end
+
+  // ---- Retirement history ---------------------------------------------------------------
+
+  logic        f_retired;      // at least one instruction has retired
+  word_t       f_next_pc;      // pc_wdata of the last retirement
+  logic [63:0] f_count;        // retirements so far
+  logic        f_known;        // f_val holds the architectural value of f_reg
+  word_t       f_val;
+  logic [3:0]  f_gap;          // cycles since the last retirement (or reset)
+  logic        f_trap_q;       // trap_o in the previous cycle
+  word_t       f_trap_pc_q;
+  exc_cause_e  f_cause_q;
+  word_t       f_tval_q;
+  logic        f_last_trap;    // the last retirement trapped
+  logic        f_dmem_q;       // a data-memory request in the previous cycle
+  logic        f_dmem_we_q;
+  logic [3:0]  f_dmem_be_q;
+  word_t       f_dmem_addr_q;
+  word_t       f_dmem_wdata_q;
+
+  logic        f_rd1;
+  logic        f_rd2;
+  word_t       f_read_val;
+
+  assign f_rd1      = rvfi_valid && rvfi_rs1_addr == f_reg;
+  assign f_rd2      = rvfi_valid && rvfi_rs2_addr == f_reg;
+  assign f_read_val = f_rd1 ? rvfi_rs1_rdata : rvfi_rs2_rdata;
+
+  always @(posedge clk_i) begin
+    if (rst_i) begin
+      f_retired <= 1'b0;
+      f_count   <= '0;
+      f_known   <= 1'b0;
+      f_gap     <= '0;
+      f_trap_q  <= 1'b0;
+      f_dmem_q  <= 1'b0;
+      f_last_trap <= 1'b0;
+    end else begin
+      f_trap_q       <= trap;
+      f_trap_pc_q    <= trap_pc;
+      f_cause_q      <= trap_cause;
+      f_tval_q       <= trap_tval;
+      f_dmem_q       <= dmem_req;
+      f_dmem_we_q    <= dmem_we;
+      f_dmem_be_q    <= dmem_be;
+      f_dmem_addr_q  <= dmem_addr;
+      f_dmem_wdata_q <= dmem_wdata;
+      if (rvfi_valid) begin
+        f_retired <= 1'b1;
+        f_next_pc <= rvfi_pc_wdata;
+        f_count   <= f_count + 64'd1;
+        f_gap     <= 4'd1;
+        f_last_trap <= rvfi_trap;
+        if (!f_known && (f_rd1 || f_rd2)) begin
+          f_known <= 1'b1;
+          f_val   <= f_read_val;
+        end
+        if (rvfi_rd_addr == f_reg) begin
+          f_known <= 1'b1;
+          f_val   <= rvfi_rd_wdata;
+        end
+      end else if (f_gap != 4'hF) begin
+        f_gap <= f_gap + 4'd1;
+      end
+    end
+  end
+
+  // ---- Properties -------------------------------------------------------------------------
+
+  always @(posedge clk_i) begin
+    if (f_past_valid && !rst_i) begin
+      if (rvfi_valid) begin
+        // P1
+        if (f_retired) assert (rvfi_pc_rdata == f_next_pc);
+        // P2
+        if (f_known && f_rd1) assert (rvfi_rs1_rdata == f_val);
+        if (f_known && f_rd2) assert (rvfi_rs2_rdata == f_val);
+        if (f_rd1 && f_rd2)   assert (rvfi_rs1_rdata == rvfi_rs2_rdata);
+        // P3
+        if (rvfi_pc_rdata == f_addr) assert (rvfi_insn == f_word);
+        // P4
+        assert (rvfi_order == f_count);
+        if (rvfi_rd_addr == '0) assert (rvfi_rd_wdata == '0);
+        if (rvfi_trap) begin
+          assert (rvfi_rd_addr == '0);
+          assert (rvfi_mem_rmask == 4'b0000 && rvfi_mem_wmask == 4'b0000);
+        end
+        // P6: the access RVFI reports is the one on the bus in the previous cycle
+        assert ((rvfi_mem_rmask | rvfi_mem_wmask) == (f_dmem_q ? f_dmem_be_q : 4'b0000));
+        if (f_dmem_q) begin
+          assert (rvfi_mem_addr == f_dmem_addr_q);
+          assert ((rvfi_mem_wmask != 4'b0000) == f_dmem_we_q);
+          if (f_dmem_we_q) assert (rvfi_mem_wdata == f_dmem_wdata_q);
+          if (!f_dmem_we_q) assert (rvfi_mem_rdata == dmem_rdata_i);
+        end
+        // P5
+        assert (rvfi_intr == f_last_trap);
+      end
+      // P5
+      assert ((rvfi_valid && rvfi_trap) == f_trap_q);
+      if (f_trap_q) begin
+        assert (rvfi_pc_rdata == f_trap_pc_q);
+        unique case (f_cause_q)
+          EXC_ILLEGAL_INSN: assert (f_tval_q == rvfi_insn);
+          EXC_BREAKPOINT:   assert (f_tval_q == rvfi_pc_rdata);
+          EXC_ECALL_M:      assert (f_tval_q == '0);
+          EXC_INSN_MISALIGNED: assert (f_tval_q[1:0] != 2'b00);
+          EXC_LOAD_MISALIGNED, EXC_STORE_MISALIGNED: assert (f_tval_q[0] || f_tval_q[1]);
+          default:          assert (1'b0);
+        endcase
+      end
+      // P6: a request is always followed by its (non-trapping) retirement
+      if (f_dmem_q) assert (rvfi_valid && !rvfi_trap);
+      // P7
+      if (f_retired) begin
+        assert (f_gap <= 4'd4);
+      end else begin
+        assert (f_gap <= 4'd6);
+      end
+      // P8
+      if (imem_req) assert (imem_addr[1:0] == 2'b00);
+      // RVFI constants
+      assert (rvfi_halt == 1'b0 && rvfi_mode == 2'd3 && rvfi_ixl == 2'd1);
+    end
+  end
+
+  // P5: the trap port and the vector
+  word_t f_vector_q;
+  always @(posedge clk_i) f_vector_q <= trap_vector_i;
+
+  always @(posedge clk_i) begin
+    if (f_past_valid && !rst_i && f_trap_q) begin
+      assert (rvfi_pc_wdata == f_vector_q);
+    end
+  end
+
+  // ---- Cover ----------------------------------------------------------------------------
+
+  logic f_prev_load, f_prev2_load;
+  reg_addr_t f_prev_rd, f_prev2_rd;
+  logic [1:0] f_since_write;  // retirements since f_reg was written (saturating)
+
+  always @(posedge clk_i) begin
+    if (rst_i) begin
+      f_prev_load   <= 1'b0;
+      f_prev2_load  <= 1'b0;
+      f_since_write <= 2'd3;
+    end else if (rvfi_valid) begin
+      f_prev_load   <= rvfi_mem_rmask != 4'b0000;
+      f_prev_rd     <= rvfi_rd_addr;
+      f_prev2_load  <= f_prev_load;
+      f_prev2_rd    <= f_prev_rd;
+      if (rvfi_rd_addr == f_reg) begin
+        f_since_write <= 2'd0;
+      end else if (f_since_write != 2'd3) begin
+        f_since_write <= f_since_write + 2'd1;
+      end
+    end
+  end
+
+  always @(posedge clk_i) begin
+    if (f_past_valid && !rst_i && rvfi_valid) begin
+      cover (f_prev_load && f_rd1 && f_prev_rd == f_reg && f_gap == 4'd3);  // load-use, 2 bubbles
+      cover (f_prev2_load && f_rd1 && f_prev2_rd == f_reg && f_since_write == 2'd1
+             && f_gap == 4'd2);                                           // load-use, 1 bubble
+      cover (f_retired && f_gap == 4'd3);                                // after a taken transfer
+      cover (rvfi_trap);
+      cover (rvfi_mem_wmask != 4'b0000);
+      cover (f_rd1 && f_since_write == 2'd0 && rvfi_rd_addr != f_reg);   // distance 1
+      cover (f_rd2 && f_since_write == 2'd1);                            // distance 2
+    end
+  end
+`endif
+
+endmodule
+
+`default_nettype wire

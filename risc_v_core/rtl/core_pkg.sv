@@ -1,8 +1,9 @@
-// Types, encodings and constants of the RV32IM + Zicsr core (task P2.1).
+// Types, encodings and constants of the RV32IM + Zicsr core (tasks P2.1, P2.2).
 //
-// Shared by the decoder, register file, ALU, branch unit and (from P2.2) the
-// pipeline. Where an RISC-V instruction field already encodes a choice, the
-// enum below reuses that encoding, so a waveform shows the same bits as the
+// Shared by the decoder, register file, ALU, branch unit and the pipeline
+// (pipeline-register payloads at the end). Where an RISC-V instruction field
+// already encodes a choice, the enum below reuses that encoding, so a waveform
+// shows the same bits as the
 // instruction and the decoder needs no translation tables:
 //   alu_op_e   = {funct7[5], funct3} of OP / OP-IMM
 //   cmp_op_e   = funct3 of BRANCH
@@ -238,5 +239,101 @@ package core_pkg;
     xu_op_t      xu_op;        // mul_op_e / div_op_e / Xtrig funct7[2:0], zero-extended
     rm_t         xu_rm;        // resolved rounding mode (never DYN); 0 for integer units
   } decoded_t;
+
+  // ---- Exceptions (privileged spec, mcause exception codes) ---------------------
+
+  // The pipeline records an exception with its instruction and takes it when
+  // the instruction reaches the commit point, MEM (architecture spec §5.5).
+  // Access faults (codes 1, 5, 7) are added with the SoC memory map (P2.5/P5.1).
+  typedef enum logic [3:0] {
+    EXC_INSN_MISALIGNED  = 4'd0,
+    EXC_ILLEGAL_INSN     = 4'd2,
+    EXC_BREAKPOINT       = 4'd3,
+    EXC_LOAD_MISALIGNED  = 4'd4,
+    EXC_STORE_MISALIGNED = 4'd6,
+    EXC_ECALL_M          = 4'd11
+  } exc_cause_e;
+
+  typedef struct packed {
+    logic       valid;
+    exc_cause_e cause;
+    word_t      tval;          // value for mtval: instruction, PC or address
+  } exc_t;
+
+  // ---- Pipeline control (task P2.2) ---------------------------------------------
+
+  // Source of an EX operand: the value read in ID, or a newer result forwarded
+  // from the instruction in MEM or in WB. Chosen in ID (forward_unit) and
+  // registered in ID/EX.
+  typedef enum logic [1:0] {
+    FWD_ID  = 2'd0,
+    FWD_MEM = 2'd1,
+    FWD_WB  = 2'd2
+  } fwd_sel_e;
+
+  // Next fetch address: sequential, a taken branch or jump in EX, or a trap
+  // taken at the commit point (MEM).
+  typedef enum logic [1:0] {
+    PC_SEQ    = 2'd0,
+    PC_BRANCH = 2'd1,
+    PC_TRAP   = 2'd2
+  } pc_sel_e;
+
+  // ---- Pipeline-register payloads -------------------------------------------------
+  //
+  // Each pipeline register is a valid bit (control state, reset) and one of
+  // these payloads (datapath, not reset, loaded only when a valid instruction
+  // enters the stage). Every field below is qualified by its valid bit.
+  // An instruction with exc.valid set has rd_we, mem_read, mem_write, branch,
+  // jal and jalr cleared, so it causes no effect besides its trap.
+
+  // ID -> EX
+  typedef struct packed {
+    word_t      pc;
+    fwd_sel_e   fwd_rs1;       // where EX takes each source from (forward_unit)
+    fwd_sel_e   fwd_rs2;
+    word_t      rs1_val;       // register-file value read in ID, before forwarding
+    word_t      rs2_val;
+    reg_addr_t  rd;
+    logic       rd_we;
+    word_t      imm;
+    op_a_sel_e  op_a_sel;
+    op_b_sel_e  op_b_sel;
+    alu_op_e    alu_op;
+    logic       branch;
+    logic       jal;
+    logic       jalr;
+    cmp_op_e    cmp_op;
+    logic       mem_read;
+    logic       mem_write;
+    mem_size_e  mem_size;
+    logic       mem_unsigned;
+    exc_t       exc;
+  } id_ex_t;
+
+  // EX -> MEM
+  typedef struct packed {
+    word_t      pc;
+    word_t      result;        // ALU result: the address for a load or store
+    word_t      store_data;    // rs2 after forwarding
+    reg_addr_t  rd;
+    logic       rd_we;
+    logic       mem_read;
+    logic       mem_write;
+    mem_size_e  mem_size;
+    logic       mem_unsigned;
+    exc_t       exc;
+  } ex_mem_t;
+
+  // MEM -> WB
+  typedef struct packed {
+    word_t      result;        // ALU result (not used for a load)
+    reg_addr_t  rd;
+    logic       rd_we;
+    logic       load;          // rd takes the load data returned in WB
+    mem_size_e  mem_size;
+    logic       mem_unsigned;
+    logic [1:0] byte_offset;   // address bits [1:0] of the load
+  } mem_wb_t;
 
 endpackage

@@ -45,7 +45,8 @@
 //   fcsr    003   [7:0]  {frm, fflags}
 //   mstatus 300   MIE [3], MPIE [7]; MPP [12:11] reads 11 (only M-mode exists);
 //                 FS reads 0 (Zfinx)
-//   misa    301   read-only value: MXL = 1 (32-bit), I, M; writes ignored
+//   misa    301   read-only value: MXL = 1 (32-bit), I, M, and X when the core
+//                 has Xtrig (MISA_X, P2.6); writes ignored
 //   mie     304   MTIE [7], MEIE [11]
 //   mtvec   305   BASE [31:2], reset to MTVEC_RESET; MODE [1:0] reads 0
 //                 (direct mode only)
@@ -74,7 +75,8 @@
 module csr_unit
   import core_pkg::*;
 #(
-  parameter word_t MTVEC_RESET = 32'h0000_0000   // trap vector after reset (aligned)
+  parameter word_t MTVEC_RESET = 32'h0000_0000,  // trap vector after reset (aligned)
+  parameter bit    MISA_X      = 1'b0            // misa.X: non-standard extension (Xtrig)
 ) (
   input  logic       clk_i,
   input  logic       rst_i,
@@ -115,7 +117,8 @@ module csr_unit
 
   localparam word_t MISA_VALUE = (32'(1) << 30)    // MXL = 1: XLEN = 32
                                | (32'(1) << 8)     // I
-                               | (32'(1) << 12);   // M
+                               | (32'(1) << 12)    // M
+                               | (32'(MISA_X) << 23);  // X
 
   // ---- State --------------------------------------------------------------------
 

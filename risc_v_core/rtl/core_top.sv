@@ -1,16 +1,29 @@
-// Top level of the RV32IM + Zicsr core (tasks P2.3-P2.5; architecture spec §5).
+// Top level of the RV32IM + Zicsr + Xtrig core (tasks P2.3-P2.6; architecture spec §5).
 //
 // Composes the 5-stage pipeline with the units around it:
 //   core_pipeline  the pipeline (fetch, decode, forwarding, hazards, EX hold,
 //                  commit point, RVFI)
 //   xu_router      routes the pipeline's xu port to the unit of the
-//                  instruction in EX
+//                  instruction in EX: the multiplier, the divider, or the
+//                  coprocessor port (Xtrig, P2.6), exported here
+//                  (doc/coprocessor_interface.md §2.1)
 //   mul_unit       MUL, MULH, MULHSU, MULHU: latency 3
 //   div_unit       DIV, DIVU, REM, REMU: latency 35
 //   csr_unit       the CSR file (P2.4): machine-mode CSRs, counters, fcsr;
 //                  and the trap unit (P2.5): trap entry, MRET, interrupts
 //
-// Later tasks add the exported coprocessor port (P2.6) and the FPU (Phase 3).
+// Phase 3 adds the FPU.
+//
+// Coprocessor port (P2.6): the xtrig_* signals are the xu port for Xtrig
+// instructions, named from the core's side (xtrig_req_valid_o drives the
+// coprocessor's req_valid_i, and so on). The core decodes custom-0, checks
+// ISA rules I1-I5 against XTRIG_OP_MASK and resolves DYN from frm, so the
+// coprocessor only sees legal operations (op = funct7[2:0], rm resolved).
+// The Xtrig instruction holds EX until the response handshake, its result
+// is written to rd and forwards to dependent instructions like any EX
+// result (the interlock), and its exception flags accrue into fflags when it
+// commits. kill is shared with the other units (a kill while idle has no
+// effect, rule X11).
 //
 // Interrupts (P2.5): timer_irq_i and ext_irq_i are level-sensitive and
 // synchronous to clk_i (machine timer and external interrupt lines, mip.MTIP
@@ -23,16 +36,21 @@
 // ALU result.
 //
 // Parameters:
-//   RESET_PC     first fetch address after reset (4-byte aligned)
-//   MTVEC_RESET  mtvec after reset: the trap vector until software sets it
+//   RESET_PC       first fetch address after reset (4-byte aligned)
+//   MTVEC_RESET    mtvec after reset: the trap vector until software sets it
+//   XTRIG_OP_MASK  bit n set: Xtrig operation funct7 = 000_0nnn is implemented
+//                  (xtrig_pkg::op_mask; 0 for a core without the coprocessor,
+//                  which then decodes every Xtrig word as illegal). misa.X
+//                  is set when it is not 0
 
 `default_nettype none
 
 module core_top
   import core_pkg::*;
 #(
-  parameter word_t RESET_PC    = 32'h0000_0000,
-  parameter word_t MTVEC_RESET = 32'h0000_0000
+  parameter word_t      RESET_PC      = 32'h0000_0000,
+  parameter word_t      MTVEC_RESET   = 32'h0000_0000,
+  parameter logic [7:0] XTRIG_OP_MASK = XTRIG_OP_MASK_ALL
 ) (
   input  logic        clk_i,
   input  logic        rst_i,
@@ -52,7 +70,20 @@ module core_top
 
   // Interrupt lines
   input  logic        timer_irq_i,
-  input  logic        ext_irq_i
+  input  logic        ext_irq_i,
+
+  // Coprocessor port (Xtrig), core side
+  output logic        xtrig_req_valid_o,
+  input  logic        xtrig_req_ready_i,
+  output logic [2:0]  xtrig_req_op_o,
+  output rm_t         xtrig_req_rm_o,
+  output word_t       xtrig_req_a_o,
+  output word_t       xtrig_req_b_o,
+  input  logic        xtrig_rsp_valid_i,
+  output logic        xtrig_rsp_ready_o,
+  input  word_t       xtrig_rsp_data_i,
+  input  logic [4:0]  xtrig_rsp_flags_i,
+  output logic        xtrig_kill_o
 
 `ifdef RISCV_FORMAL
   ,
@@ -136,7 +167,8 @@ module core_top
   // ---- Pipeline -----------------------------------------------------------------------
 
   core_pipeline #(
-    .RESET_PC (RESET_PC)
+    .RESET_PC      (RESET_PC),
+    .XTRIG_OP_MASK (XTRIG_OP_MASK)
   ) u_core_pipeline (
     .clk_i            (clk_i),
     .rst_i            (rst_i),
@@ -207,7 +239,8 @@ module core_top
   // ---- CSR file and trap unit --------------------------------------------------------
 
   csr_unit #(
-    .MTVEC_RESET (MTVEC_RESET)
+    .MTVEC_RESET (MTVEC_RESET),
+    .MISA_X      (XTRIG_OP_MASK != 8'h00)
   ) u_csr_unit (
     .clk_i         (clk_i),
     .rst_i         (rst_i),
@@ -253,8 +286,22 @@ module core_top
     .div_rsp_valid_i (div_rsp_valid),
     .div_rsp_ready_o (div_rsp_ready),
     .div_rsp_data_i  (div_rsp_data),
-    .div_rsp_flags_i (div_rsp_flags)
+    .div_rsp_flags_i (div_rsp_flags),
+    .xtrig_req_valid_o (xtrig_req_valid_o),
+    .xtrig_req_ready_i (xtrig_req_ready_i),
+    .xtrig_rsp_valid_i (xtrig_rsp_valid_i),
+    .xtrig_rsp_ready_o (xtrig_rsp_ready_o),
+    .xtrig_rsp_data_i  (xtrig_rsp_data_i),
+    .xtrig_rsp_flags_i (xtrig_rsp_flags_i)
   );
+
+  // The request bus is shared by every unit (only the selected one sees
+  // req_valid); Xtrig takes the low 3 bits of the op (funct7[2:0]).
+  assign xtrig_req_op_o = xu_req_op[2:0];
+  assign xtrig_req_rm_o = xu_req_rm;
+  assign xtrig_req_a_o  = xu_req_a;
+  assign xtrig_req_b_o  = xu_req_b;
+  assign xtrig_kill_o   = xu_kill;
 
   mul_unit u_mul_unit (
     .clk_i       (clk_i),
@@ -286,9 +333,9 @@ module core_top
     .kill_i      (xu_kill)
   );
 
-  // The rounding mode is for the FPU and Xtrig (P2.6, Phase 3).
+  // xu_op[4:3] is for the FPU (Phase 3); Xtrig and the integer units use [2:0].
   logic unused_xu;
-  assign unused_xu = ^xu_req_rm;
+  assign unused_xu = ^xu_req_op[XU_OP_W-1:3];
 
 endmodule
 

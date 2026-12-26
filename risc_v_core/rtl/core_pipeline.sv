@@ -1,4 +1,4 @@
-// Five-stage in-order RV32IM + Zicsr pipeline (tasks P2.2-P2.5; architecture spec §5.1).
+// Five-stage in-order RV32IM + Zicsr + Xtrig pipeline (tasks P2.2-P2.6; architecture spec §5.1).
 //
 //   IF   if_stage     fetch PC, next-PC select; synchronous instruction memory
 //   ID   id_stage     decode, register-file read, exceptions found in ID,
@@ -27,7 +27,7 @@
 //     two bubbles (resolved in EX, static not-taken prediction). Trap and
 //     MRET: three bubbles (taken in MEM). Interrupt: the handler's first
 //     instruction retires 5 cycles after the interrupt is taken.
-//   - xu instruction (M; later FPU and Xtrig): EX holds from its issue cycle
+//   - xu instruction (M, Xtrig; later the FPU): EX holds from its issue cycle
 //     to the response handshake, W + L cycles in all, where W is the number
 //     of cycles req_ready_i is low after the request is raised and L the
 //     unit's latency; that is W + L bubbles. Its result forwards like an ALU
@@ -63,7 +63,10 @@
 //
 // xu port (doc/coprocessor_interface.md; core side in xu_issue): one request
 // bus shared by every unit, with xu_unit_o naming the unit of the instruction
-// in EX. core_top routes the request and the response (xu_router).
+// in EX. core_top routes the request and the response (xu_router): to the
+// multiplier, the divider, or the exported coprocessor port (Xtrig, P2.6).
+// The response flags of the committing instruction go to fflags (commit
+// port), so Xtrig exception flags accrue there.
 //
 // CSR port (P2.4; csr_unit in core_top): the CSR instruction in EX reads
 // csr_addr_o and receives csr_rdata_i in the same cycle; it is the oldest
@@ -73,18 +76,18 @@
 // value) and its exception flags (fflags_o). frm_i is fcsr.frm, for the
 // decoder.
 //
-// Xtrig, whose port comes in P2.6, raises an illegal-instruction exception
-// for now (id_stage).
-//
 // Parameters:
-//   RESET_PC  first fetch address after reset (4-byte aligned)
+//   RESET_PC       first fetch address after reset (4-byte aligned)
+//   XTRIG_OP_MASK  implemented Xtrig operations (decoder, ISA rule I2; 0 for
+//                  a core without the coprocessor)
 
 `default_nettype none
 
 module core_pipeline
   import core_pkg::*;
 #(
-  parameter word_t RESET_PC = 32'h0000_0000
+  parameter word_t      RESET_PC      = 32'h0000_0000,
+  parameter logic [7:0] XTRIG_OP_MASK = XTRIG_OP_MASK_ALL
 ) (
   input  logic        clk_i,
   input  logic        rst_i,
@@ -235,7 +238,9 @@ module core_pipeline
   assign ex_we      = id_ex_valid_q && id_ex_q.rd_we;
   assign mem_fwd_we = ex_mem_valid_q && ex_mem_q.rd_we && !ex_mem_q.mem_read;
 
-  id_stage u_id_stage (
+  id_stage #(
+    .XTRIG_OP_MASK (XTRIG_OP_MASK)
+  ) u_id_stage (
     .pc_i       (if_id_pc_q),
     .inst_i     (imem_rdata_i),
     .frm_i      (frm_i),

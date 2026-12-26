@@ -93,7 +93,7 @@ The SoC top level (`integration/`) reads both from `xtrig_pkg` and passes them t
 
 ## 3. What the core does for each `Xtrig` instruction
 
-The coprocessor needs only values, so the core does all instruction handling. This section is the core-side contract, and task P2.6 implements it.
+The coprocessor needs only values, so the core does all instruction handling. This section is the core-side contract, and task P2.6 implements it (`core_top` exports the port as `xtrig_*`, named from the core's side; [core README](../risc_v_core/README.md#coprocessor-port-p26)).
 
 | Stage | Core action |
 |---|---|

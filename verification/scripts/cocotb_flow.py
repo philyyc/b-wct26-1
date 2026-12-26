@@ -45,6 +45,7 @@ def run_cocotb(
     defines: Mapping[str, object] | None = None,
     extra_sources: Sequence[Path] = (),
     build_name: str | None = None,
+    testcase: str | Sequence[str] | None = None,
 ) -> None:
     """Build `toplevel` with Verilator and run the cocotb tests in `test_module`.
 
@@ -58,6 +59,7 @@ def run_cocotb(
         defines: preprocessor defines.
         extra_sources: test-only HDL files (e.g. a wrapper), compiled after the RTL.
         build_name: build folder name; give each parameter set its own.
+        testcase: run only these cocotb tests (default: all in test_module).
     """
     sim = os.environ.get("SIM", "verilator")
     if sim != "verilator":
@@ -86,6 +88,7 @@ def run_cocotb(
     runner.test(
         hdl_toplevel=toplevel,
         test_module=test_module,
+        testcase=testcase,
         test_dir=build_dir,
         build_dir=build_dir,
         results_xml=str(build_dir / "results.xml"),

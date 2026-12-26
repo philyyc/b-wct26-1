@@ -1,4 +1,4 @@
-// Instruction decode stage (tasks P2.2-P2.4). Combinational.
+// Instruction decode stage (tasks P2.2-P2.5). Combinational.
 //
 // Decodes the instruction returned by the instruction memory, marks the
 // exceptions found in ID, chooses the forwarding source of each operand
@@ -17,13 +17,14 @@
 //
 // Instruction classes added by later tasks decode as illegal for now, so the
 // pipeline has a defined behaviour for every word (removed task by task):
-//   MRET  P2.5      Xtrig (custom-0)  P2.6
+//   Xtrig (custom-0)  P2.6      Zfinx  P3.6
+// MRET (P2.5) is marked in the payload and takes effect at the commit point.
 // M instructions (P2.3) go to the multiplier or divider on the xu port. CSR
 // instructions (P2.4) read and write the CSR file (csr_unit) from EX and MEM;
 // their legality is checked here from the address (core_pkg::csr_access_legal),
 // so every illegal-instruction trap is raised in ID.
-// WFI is a no-op, which the privileged spec allows; P2.5 keeps it so unless
-// interrupts need otherwise. FENCE is a no-op (AD9).
+// WFI is a no-op, which the privileged spec allows (an interrupt is still
+// taken on the next instruction). FENCE is a no-op (AD9).
 //
 // frm_i: fcsr.frm, from which the decoder resolves DYN for Xtrig. It is
 // current for the instruction in ID, because an instruction after a CSR write
@@ -76,7 +77,7 @@ module id_stage
   // M (XU_MUL, XU_DIV) is supported from P2.3 and CSR instructions from P2.4;
   // XU_FPU is never decoded before Phase 3, and Xtrig follows with the
   // coprocessor port (P2.6).
-  assign not_yet_supported = dec.mret || (dec.xu_unit == XU_FPU) || (dec.xu_unit == XU_XTRIG);
+  assign not_yet_supported = (dec.xu_unit == XU_FPU) || (dec.xu_unit == XU_XTRIG);
   assign csr_illegal       = dec.csr && !csr_access_legal(dec.csr_addr, dec.csr_write);
 
   always_comb begin
@@ -134,6 +135,7 @@ module id_stage
     id_ex_o.xu_rm        = dec.xu_rm;
     id_ex_o.csr          = dec.csr && !exc.valid;
     id_ex_o.csr_write    = dec.csr_write && !exc.valid;
+    id_ex_o.mret         = dec.mret && !exc.valid;
     id_ex_o.csr_op       = dec.csr_op;
     id_ex_o.csr_use_imm  = dec.csr_use_imm;
     id_ex_o.csr_addr     = dec.csr_addr;

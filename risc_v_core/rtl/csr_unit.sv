@@ -1,4 +1,5 @@
-// CSR file of the core (task P2.4; architecture spec §5.4). Machine mode only.
+// CSR file and trap unit of the core (tasks P2.4, P2.5; architecture spec §5.4,
+// §5.5). Machine mode only.
 //
 // Read port (combinational): the CSR instruction in EX reads rd_addr_i. CSR
 // instructions serialise (hazard_unit): one enters EX only when no older
@@ -16,7 +17,26 @@
 //   - fflags accrues the instruction's exception flags (fflags_i, from its xu
 //     response; P2.6 and Phase 3 are the sources).
 // Nothing changes before an instruction commits, so an instruction squashed
-// in EX or MEM (by a trap, and from P2.5 by an interrupt) has no effect.
+// in EX or MEM (by a trap or an interrupt) has no effect.
+//
+// Trap port (P2.5): in the cycle the pipeline takes a trap (trap_i):
+//   mepc <- trap_pc_i; mstatus.MPIE <- MIE, MIE <- 0; and
+//   exception  mcause <- its cause, mtval <- trap_tval_i;
+//   interrupt  mcause <- {1, the highest-priority enabled pending interrupt:
+//              MEI (11) before MTI (7)}, mtval <- 0.
+// The pipeline fetches next from trap_vector_o = mtvec (direct mode). A trap
+// and a commit never happen in the same cycle (a trapping instruction or an
+// interrupt's victim does not commit, and an interrupt with MEM empty has
+// nothing to commit), so trap entry never meets a CSR write.
+// MRET (mret_i, in the cycle it commits): MIE <- MPIE, MPIE <- 1; the
+// pipeline fetches next from mret_target_o = mepc.
+//
+// Interrupts: mip.MTIP and mip.MEIP are timer_irq_i and ext_irq_i, registered
+// (level-sensitive; the source keeps its line high until software clears the
+// cause). irq_o, an enabled interrupt pending (mstatus.MIE and mie & mip), is
+// a function of registers only, so it reaches the pipeline's flush logic
+// early in the cycle. A change of MIE or mie by a CSR write or MRET takes
+// effect from the cycle after it commits.
 //
 // CSRs and fields (reads of other bits return 0; writes to them are ignored):
 //   fflags  001   [4:0]  NV DZ OF UF NX
@@ -27,7 +47,8 @@
 //                 FS reads 0 (Zfinx)
 //   misa    301   read-only value: MXL = 1 (32-bit), I, M; writes ignored
 //   mie     304   MTIE [7], MEIE [11]
-//   mtvec   305   BASE [31:2]; MODE [1:0] reads 0 (direct mode only)
+//   mtvec   305   BASE [31:2], reset to MTVEC_RESET; MODE [1:0] reads 0
+//                 (direct mode only)
 //   mstatush 310  reads 0
 //   mcountinhibit 320  reads 0 (the counters always count)
 //   mscratch 340  [31:0]
@@ -35,7 +56,6 @@
 //   mcause  342   [31:0] (WLRL: holds what is written)
 //   mtval   343   [31:0]
 //   mip     344   MTIP [7], MEIP [11]: read-only, from the interrupt inputs
-//                 (P2.5; 0 until then)
 //   mcycle(h)   B00/B80, minstret(h) B02/B82: 64-bit counters. mcycle counts
 //                 every clock cycle after reset, minstret every instruction
 //                 that commits
@@ -53,7 +73,9 @@
 
 module csr_unit
   import core_pkg::*;
-(
+#(
+  parameter word_t MTVEC_RESET = 32'h0000_0000   // trap vector after reset (aligned)
+) (
   input  logic       clk_i,
   input  logic       rst_i,
 
@@ -68,9 +90,28 @@ module csr_unit
   input  logic       retire_i,
   input  logic [4:0] fflags_i,
 
+  // Trap port (P2.5)
+  input  logic       trap_i,
+  input  logic       trap_intr_i,
+  input  exc_cause_e trap_cause_i,
+  input  word_t      trap_pc_i,
+  input  word_t      trap_tval_i,
+  input  logic       mret_i,
+  output word_t      trap_vector_o,
+  output word_t      mret_target_o,
+
+  // Interrupts (P2.5)
+  input  logic       timer_irq_i,
+  input  logic       ext_irq_i,
+  output logic       irq_o,
+
   // To the pipeline
   output rm_t        frm_o
 );
+
+  if (MTVEC_RESET[1:0] != 2'b00) begin : g_bad_mtvec_reset
+    $fatal(1, "MTVEC_RESET must be 4-byte aligned");
+  end
 
   localparam word_t MISA_VALUE = (32'(1) << 30)    // MXL = 1: XLEN = 32
                                | (32'(1) << 8)     // I
@@ -91,6 +132,8 @@ module csr_unit
   word_t       mtval_q;
   logic [63:0] mcycle_q;
   logic [63:0] minstret_q;
+  logic        mtip_q;         // mip.MTIP
+  logic        meip_q;         // mip.MEIP
 
   word_t       mstatus;
   word_t       mie;
@@ -99,7 +142,31 @@ module csr_unit
   assign mstatus = (32'(mpie_q) << MSTATUS_MPIE) | (32'(mie_q) << MSTATUS_MIE)
                  | (32'(2'b11) << 11);
   assign mie     = (32'(meie_q) << IRQ_MEI) | (32'(mtie_q) << IRQ_MTI);
-  assign mip     = '0;
+  assign mip     = (32'(meip_q) << IRQ_MEI) | (32'(mtip_q) << IRQ_MTI);
+
+  // ---- Interrupts -----------------------------------------------------------------
+
+  logic  mei;           // machine external interrupt pending and enabled in mie
+  logic  mti;
+  word_t intr_cause;
+
+  always_ff @(posedge clk_i) begin
+    if (rst_i) begin
+      mtip_q <= 1'b0;
+      meip_q <= 1'b0;
+    end else begin
+      mtip_q <= timer_irq_i;
+      meip_q <= ext_irq_i;
+    end
+  end
+
+  assign mei        = meie_q && meip_q;
+  assign mti        = mtie_q && mtip_q;
+  assign irq_o      = mie_q && (mei || mti);
+  assign intr_cause = {1'b1, 26'd0, mei ? 5'(IRQ_MEI) : 5'(IRQ_MTI)};
+
+  assign trap_vector_o = {mtvec_q, 2'b00};
+  assign mret_target_o = {mepc_q, 2'b00};
 
   // ---- Read ---------------------------------------------------------------------
 
@@ -128,8 +195,9 @@ module csr_unit
   // ---- Write --------------------------------------------------------------------
 
   // Control state: reset. mstatus.MIE = 0 after reset (privileged spec §3.4);
-  // MPIE is reset too so that mstatus reads a defined value. The other CSRs
-  // are not reset: software writes them before use, as the spec allows.
+  // MPIE is reset too so that mstatus reads a defined value, and mtvec so that
+  // a trap before software sets it has a defined target. The other CSRs are
+  // not reset: software writes them before use, as the spec allows.
   always_ff @(posedge clk_i) begin
     if (rst_i) begin
       mie_q    <= 1'b0;
@@ -138,8 +206,16 @@ module csr_unit
       meie_q   <= 1'b0;
       fflags_q <= '0;
       frm_q    <= RM_RNE;
+      mtvec_q  <= MTVEC_RESET[31:2];
     end else begin
       fflags_q <= fflags_q | fflags_i;
+      if (trap_i) begin
+        mpie_q <= mie_q;
+        mie_q  <= 1'b0;
+      end else if (mret_i) begin
+        mie_q  <= mpie_q;
+        mpie_q <= 1'b1;
+      end
       if (we_i) begin
         unique case (waddr_i)
           CSR_FFLAGS:  fflags_q <= wdata_i[4:0];
@@ -156,6 +232,7 @@ module csr_unit
             mtie_q <= wdata_i[IRQ_MTI];
             meie_q <= wdata_i[IRQ_MEI];
           end
+          CSR_MTVEC:   mtvec_q <= wdata_i[31:2];
           default: ;
         endcase
       end
@@ -163,9 +240,12 @@ module csr_unit
   end
 
   always_ff @(posedge clk_i) begin
-    if (we_i) begin
+    if (trap_i) begin
+      mepc_q   <= trap_pc_i[31:2];
+      mcause_q <= trap_intr_i ? intr_cause : 32'(trap_cause_i);
+      mtval_q  <= trap_intr_i ? '0 : trap_tval_i;
+    end else if (we_i) begin
       unique case (waddr_i)
-        CSR_MTVEC:    mtvec_q    <= wdata_i[31:2];
         CSR_MSCRATCH: mscratch_q <= wdata_i;
         CSR_MEPC:     mepc_q     <= wdata_i[31:2];
         CSR_MCAUSE:   mcause_q   <= wdata_i;
@@ -202,6 +282,9 @@ module csr_unit
   end
 
   assign frm_o = frm_q;
+
+  logic unused;
+  assign unused = ^trap_pc_i[1:0];    // PCs are 4-byte aligned
 
 endmodule
 

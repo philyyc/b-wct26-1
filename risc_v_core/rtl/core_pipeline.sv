@@ -1,4 +1,4 @@
-// Five-stage in-order RV32IM + Zicsr pipeline (tasks P2.2-P2.4; architecture spec §5.1).
+// Five-stage in-order RV32IM + Zicsr pipeline (tasks P2.2-P2.5; architecture spec §5.1).
 //
 //   IF   if_stage     fetch PC, next-PC select; synchronous instruction memory
 //   ID   id_stage     decode, register-file read, exceptions found in ID,
@@ -8,7 +8,7 @@
 //   MEM  mem_stage    data-memory request, misaligned access, commit point
 //   WB   wb_stage     load data, register-file write
 //   hazard_unit       load-use stall, EX hold, CSR serialisation, branch
-//                     flush, trap flush, next-PC select
+//                     flush, trap, interrupt and MRET flush, next-PC select
 //   core_rvfi         RVFI retirement port (only with RISCV_FORMAL)
 //
 // This module is the pipeline on its own: it can be simulated and proved
@@ -24,8 +24,9 @@
 //   - Load-use: two bubbles for a reader right after the load, one with an
 //     instruction in between (AD10: load data reaches readers through the
 //     register file in ID, not through EX forwarding). Taken branch or jump:
-//     two bubbles (resolved in EX, static not-taken prediction). Trap: three
-//     bubbles (taken in MEM).
+//     two bubbles (resolved in EX, static not-taken prediction). Trap and
+//     MRET: three bubbles (taken in MEM). Interrupt: the handler's first
+//     instruction retires 5 cycles after the interrupt is taken.
 //   - xu instruction (M; later FPU and Xtrig): EX holds from its issue cycle
 //     to the response handshake, W + L cycles in all, where W is the number
 //     of cycles req_ready_i is low after the request is raised and L the
@@ -43,11 +44,22 @@
 //         write, the bytes with dmem_be_o set are written at the clock edge.
 //         The address is word-aligned and the byte lanes select the bytes.
 //
-// Trap port (to the trap unit, P2.5): trap_o is high in the cycle an
-// instruction with an exception is at the commit point (MEM), with its cause,
-// PC and mtval. The pipeline squashes the younger instructions and fetches
-// next from trap_vector_i (sampled in that cycle; must be 4-byte aligned).
-// The trapping instruction retires without writing rd or memory.
+// Trap port (to csr_unit, P2.5): trap_o is high in the cycle a trap is taken,
+// and the pipeline fetches next from trap_vector_i (sampled in that cycle;
+// must be 4-byte aligned). Two kinds:
+//   exception  (trap_intr_o low) an instruction with an exception is at the
+//              commit point (MEM), with its cause, PC and mtval. The younger
+//              instructions are squashed; the trapping instruction retires
+//              without writing rd or memory.
+//   interrupt  (trap_intr_o high) irq_i, an enabled interrupt pending, is
+//              taken on the oldest instruction not yet committed: the one in
+//              MEM, else the one in EX (hazard_unit). trap_pc_o is its PC
+//              (mepc); it is squashed with everything younger and never
+//              retires. trap_cause_o and trap_tval_o do not apply (csr_unit
+//              chooses the interrupt cause; mtval is 0).
+// MRET: mret_o is high when an MRET commits (csr_unit restores mstatus); the
+// younger instructions are squashed and fetch restarts at mret_target_i
+// (mepc, 4-byte aligned).
 //
 // xu port (doc/coprocessor_interface.md; core side in xu_issue): one request
 // bus shared by every unit, with xu_unit_o naming the unit of the instruction
@@ -61,8 +73,8 @@
 // value) and its exception flags (fflags_o). frm_i is fcsr.frm, for the
 // decoder.
 //
-// Instructions whose units come in later tasks (MRET, Xtrig) raise an
-// illegal-instruction exception for now (id_stage).
+// Xtrig, whose port comes in P2.6, raises an illegal-instruction exception
+// for now (id_stage).
 //
 // Parameters:
 //   RESET_PC  first fetch address after reset (4-byte aligned)
@@ -92,10 +104,14 @@ module core_pipeline
 
   // Commit-point trap
   output logic        trap_o,
+  output logic        trap_intr_o,
   output exc_cause_e  trap_cause_o,
   output word_t       trap_pc_o,
   output word_t       trap_tval_o,
   input  word_t       trap_vector_i,
+  output logic        mret_o,
+  input  word_t       mret_target_i,
+  input  logic        irq_i,
 
   // CSR port (csr_unit)
   output csr_addr_t   csr_addr_o,
@@ -156,6 +172,8 @@ module core_pipeline
   logic    flush_front;
   logic    flush_ex;
   logic    ex_xu_wait;
+  logic    intr;           // an interrupt is taken this cycle
+  logic    intr_mem;       // ... on the instruction in MEM
 
   // ---- IF -------------------------------------------------------------------------------
 
@@ -170,6 +188,7 @@ module core_pipeline
     .stall_i         (stall_front),
     .branch_target_i (ex_target),
     .trap_vector_i   (trap_vector_i),
+    .mret_target_i   (mret_target_i),
     .imem_req_o      (imem_req_o),
     .imem_addr_o     (imem_addr_o)
   );
@@ -347,10 +366,13 @@ module core_pipeline
 
   mem_wb_t mem_wb_d;
   logic    mem_trap;
+  logic    mem_mret;
+  word_t   mem_trap_pc;
 
   mem_stage u_mem_stage (
     .valid_i      (ex_mem_valid_q),
     .ex_mem_i     (ex_mem_q),
+    .intr_i       (intr_mem),
     .dmem_req_o   (dmem_req_o),
     .dmem_we_o    (dmem_we_o),
     .dmem_be_o    (dmem_be_o),
@@ -358,22 +380,28 @@ module core_pipeline
     .dmem_wdata_o (dmem_wdata_o),
     .trap_o       (mem_trap),
     .trap_cause_o (trap_cause_o),
-    .trap_pc_o    (trap_pc_o),
+    .trap_pc_o    (mem_trap_pc),
     .trap_tval_o  (trap_tval_o),
     .commit_o     (commit_o),
     .csr_we_o     (csr_we_o),
     .csr_waddr_o  (csr_waddr_o),
     .csr_wdata_o  (csr_wdata_o),
     .fflags_o     (fflags_o),
+    .mret_o       (mem_mret),
     .mem_wb_o     (mem_wb_d)
   );
 
-  assign trap_o = mem_trap;
+  // Trap port. An interrupt's PC is the one of its victim: the instruction
+  // in MEM, else the one in EX (MEM is then empty).
+  assign trap_o      = mem_trap || intr;
+  assign trap_intr_o = intr;
+  assign trap_pc_o   = ex_mem_valid_q ? mem_trap_pc : id_ex_q.pc;
+  assign mret_o      = mem_mret;
 
-  // MEM/WB
+  // MEM/WB: an interrupt's victim in MEM is dropped.
   logic    mem_wb_load;
 
-  assign mem_wb_load = ex_mem_valid_q;
+  assign mem_wb_load = ex_mem_valid_q && !intr_mem;
 
   always_ff @(posedge clk_i) begin
     if (rst_i) begin
@@ -420,7 +448,11 @@ module core_pipeline
     .mem_rd_i       (ex_mem_q.rd),
     .mem_trap_i     (mem_trap),
     .mem_csr_we_i   (ex_mem_q.csr_we),
+    .mem_mret_i     (mem_mret),
+    .irq_i          (irq_i),
     .pc_sel_o       (pc_sel),
+    .intr_o         (intr),
+    .intr_mem_o     (intr_mem),
     .stall_front_o  (stall_front),
     .hold_ex_o      (hold_ex),
     .flush_front_o  (flush_front),
@@ -465,6 +497,9 @@ module core_pipeline
     .mem_pc_i         (ex_mem_q.pc),
     .mem_trap_i       (mem_trap),
     .trap_vector_i    (trap_vector_i),
+    .mem_mret_i       (mem_mret),
+    .mret_target_i    (mret_target_i),
+    .intr_i           (intr),
     .dmem_req_i       (dmem_req_o),
     .dmem_we_i        (dmem_we_o),
     .dmem_be_i        (dmem_be_o),

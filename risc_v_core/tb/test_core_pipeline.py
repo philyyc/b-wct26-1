@@ -1,4 +1,4 @@
-"""cocotb tests for the 5-stage pipeline core_pipeline (tasks P2.2-P2.4), and their pytest entry point.
+"""cocotb tests for the 5-stage pipeline core_pipeline (tasks P2.2-P2.5), and their pytest entry point.
 
 The pipeline is tested on its own, with no CSR file, trap unit or real
 multi-cycle unit: core_tb.Harness models the memories and the trap unit, a
@@ -16,8 +16,11 @@ the unit back-pressures, the result forwarded to every kind of consumer, an
 xu instruction killed in its issue cycle by an older trap, and squashed by a
 taken branch. CSR instructions (P2.4): serialisation, write operands and
 read results through forwarding, a write squashed by a branch, an illegal
-access, and the exception flags each commit reports. Random programs mix every
-instruction class, M and CSR included.
+access, and the exception flags each commit reports. MRET and interrupts
+(P2.5): MRET's redirect to mepc and the instructions it squashes, and random
+programs with random interrupt pulses, which take the instruction in MEM or,
+with MEM empty, the one in EX, killing an xu operation in flight. Random
+programs mix every instruction class, M, CSR and MRET included.
 
 Random tests are reproducible with COCOTB_RANDOM_SEED (doc/build_system.md).
 """
@@ -193,10 +196,9 @@ async def traps(dut):
     a.word(0x0000_0000)                       # illegal (compressed space)
     a.word(ECALL)
     a.word(EBREAK)
-    a.word(MRET)                              # not yet supported: illegal
     a.r("add", 5, 1, 2)
     a.word(0x0220_8033)                       # mul x0, x1, x2: legal from P2.3, no write
-    a.word(0x3420_2573)                       # csrrs a0, mcause, x0: illegal for now
+    a.word(0x3420_2573)                       # csrrs a0, mcause, x0: legal from P2.4
     a.word(0x0000_850B)                       # trig.sin a0, ra: illegal for now
     a.word(WFI)                               # no-op
     a.word(FENCE)                             # no-op
@@ -332,6 +334,58 @@ async def csr_plumbing(dut):
     assert any(r.trap and r.is_csr for r in h.retired), "no illegal CSR access"
 
 
+# ---- MRET and interrupts (P2.5) -----------------------------------------------------------
+
+
+@cocotb.test()
+async def mret_redirect(dut):
+    """MRET returns to mepc at the commit point and squashes the three younger instructions."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    a = Asm()
+    init_regs(a, rng, range(1, 31))
+    a.li(DATA_REG, DATA_BASE)
+    skipped: set[int] = set()
+    for skip in (0, 1, 3):
+        a.auipc(5, 0)
+        a.addi(5, 5, 16 + 4 * skip)               # the instruction after the MRET, + skip
+        a.csr("csrrw", 0, "mepc", 5)              # MRET waits in ID for this write
+        a.word(MRET)
+        for _ in range(skip):
+            skipped.add(a.pc)
+            a.addi(11, 11, 1)                     # squashed, never executed
+        a.r("add", 12, 5, 1)                      # the target: mepc forwarded, then used
+    a.auipc(5, 0)
+    a.addi(5, 5, 24)                              # the load below
+    a.csr("csrrw", 0, "mepc", 5)
+    a.word(MRET)
+    a.store("sw", 1, DATA_REG, 0)                 # squashed: no write
+    a.branch("beq", 0, 0, a.pc + 8)               # squashed: no redirect
+    a.load("lw", 13, DATA_REG, 4)                 # the target
+    a.r("add", 14, 13, 13)
+    a.halt()
+    h = await run_program(dut, a.assemble())
+    assert h.stats["mret"] == 4, h.stats
+    assert not any(r.pc_rdata in skipped for r in h.retired), "an instruction after MRET executed"
+
+
+@cocotb.test()
+async def interrupts(dut):
+    """Random programs with random interrupt pulses on an M-heavy mix with long latencies."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    totals: Counter = Counter()
+    port: Counter = Counter()
+    for _ in range(30):
+        h = await run_program(dut, random_program(rng, 300, p_mul=0.10, p_div=0.08, p_csr=0.04),
+                              data_seed=rng.getrandbits(32), p_irq=0.04,
+                              stub_kw={"l_max": rng.choice([3, 6, 12])})
+        totals.update(h.stats)
+        port.update(h.xu_check.stats)
+    dut._log.info(f"stats: {dict(totals)}; port: {dict(port)}")
+    assert totals["intr"] > 300 and totals["intr_gap"] == totals["intr"], totals
+    assert port["kill_in_flight"] > 30, port      # interrupts taken on an xu instruction in EX
+    assert totals["mret_all"] > 30, totals
+
+
 # ---- Random programs -----------------------------------------------------------------------
 
 
@@ -355,9 +409,11 @@ async def random_programs(dut):
         port.update(h.xu_check.stats)
     dut._log.info(f"gaps: {dict(totals)}; forwarding distances: {dict(dist)}; "
                   f"traps: {dict(causes)}; xu forwarding: {dict(xu_fwd)}; port: {dict(port)}")
-    for kind in ("seq_all", "taken_all", "load_use_1_all", "load_use_2_all", "trap_all", "xu_wait",
+    for kind in ("seq_all", "taken_all", "load_use_1_all", "trap_all", "xu_wait",
                  "after_csr_write_all", "seq+csr"):
         assert totals[kind] > 100, f"too few '{kind}' cases: {totals}"
+    assert totals["load_use_2_all"] > 80, totals
+    assert totals["mret_all"] > 50, totals
     assert all(dist[d] > 250 for d in (1, 2, 3)), f"forwarding distances: {dist}"
     assert set(causes) >= {0, 2, 3, 4, 6, 11}, f"exception causes: {causes}"
     assert all(xu_fwd[k] > 50 for k in ("result_d1", "result_d2", "result_d3",

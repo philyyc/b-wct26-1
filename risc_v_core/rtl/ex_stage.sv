@@ -152,6 +152,7 @@ module ex_stage
     ex_mem_o.mem_size     = id_ex_i.mem_size;
     ex_mem_o.mem_unsigned = id_ex_i.mem_unsigned;
     ex_mem_o.csr_we       = id_ex_i.csr_write;
+    ex_mem_o.mret         = id_ex_i.mret;
     ex_mem_o.csr_op       = id_ex_i.csr_op;
     ex_mem_o.csr_addr     = id_ex_i.csr_addr;
     ex_mem_o.fflags       = is_xu ? xu_rsp_flags_i : 5'b00000;

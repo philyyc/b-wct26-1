@@ -1,4 +1,4 @@
-// RVFI retirement tracker of the pipeline (task P2.2; architecture spec §5.6).
+// RVFI retirement tracker of the pipeline (tasks P2.2, P2.5; architecture spec §5.6).
 //
 // core_pipeline instantiates it only when RISCV_FORMAL is defined, so a normal
 // build carries none of this state. It shadows the ID/EX, EX/MEM and MEM/WB
@@ -9,10 +9,14 @@
 // Reported per retired instruction:
 //   insn, pc_rdata         the instruction word and its address
 //   pc_wdata               address of the next instruction in program order:
-//                          the trap vector if it trapped, the target of a
-//                          taken branch or jump, else pc + 4
+//                          the trap vector if it trapped, mepc for MRET, the
+//                          target of a taken branch or jump, else pc + 4
 //   trap                   it raised an exception: no rd write, no memory access
-//   intr                   first instruction of a trap handler
+//   intr                   first instruction of a trap handler, after an
+//                          exception or an interrupt. An instruction taken by
+//                          an interrupt (the victim) never retires: the
+//                          handler's first instruction follows the previous
+//                          retirement, whose pc_wdata is the victim's PC
 //   rs1/rs2_addr, _rdata   sources it read, with the values after forwarding;
 //                          0 for an unused source and for an instruction that
 //                          trapped in ID (it read nothing)
@@ -50,6 +54,9 @@ module core_rvfi
   input  word_t       mem_pc_i,
   input  logic        mem_trap_i,
   input  word_t       trap_vector_i,
+  input  logic        mem_mret_i,
+  input  word_t       mret_target_i,
+  input  logic        intr_i,             // an interrupt is taken this cycle
   input  logic        dmem_req_i,
   input  logic        dmem_we_i,
   input  logic [3:0]  dmem_be_i,
@@ -143,6 +150,8 @@ module core_rvfi
   always_comb begin
     if (mem_trap_i) begin
       pc_wdata = trap_vector_i;
+    end else if (mem_mret_i) begin
+      pc_wdata = mret_target_i;
     end else if (mem_redirect_q) begin
       pc_wdata = mem_target_q;
     end else begin
@@ -173,15 +182,19 @@ module core_rvfi
   // ---- Retirement ---------------------------------------------------------------------
 
   logic [63:0] order_q;
-  logic        in_handler_q;   // a trap retired; the next retirement starts its handler
+  logic        in_handler_q;   // the next retirement starts a trap handler
 
+  // A trap retiring now, or an interrupt taken now (its victim never
+  // retires), makes the next retirement the handler's first instruction.
+  // An instruction retiring in the cycle an interrupt is taken is older than
+  // the victim, so it is not marked.
   always_ff @(posedge clk_i) begin
     if (rst_i) begin
       order_q      <= '0;
       in_handler_q <= 1'b0;
-    end else if (wb_valid_i) begin
-      order_q      <= order_q + 64'd1;
-      in_handler_q <= wb_trap_q;
+    end else begin
+      if (wb_valid_i) order_q <= order_q + 64'd1;
+      in_handler_q <= intr_i || (wb_valid_i ? wb_trap_q : in_handler_q);
     end
   end
 

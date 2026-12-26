@@ -1,4 +1,4 @@
-// Memory stage and commit point (tasks P2.2, P2.4). Combinational.
+// Memory stage and commit point (tasks P2.2, P2.4, P2.5). Combinational.
 //
 // Load/store access: the address is the EX result. Byte enables and the store
 // data are placed on the byte lanes of the 32-bit data bus, and the request
@@ -19,7 +19,13 @@
 // (P2.4) to count it in minstret, accrue its exception flags, and perform its
 // CSR write: the new value is the operand (store_data) written, set into or
 // cleared from the old value (result, read in EX). All CSR state changes
-// therefore happen here, never earlier.
+// therefore happen here, never earlier. An MRET that commits raises mret_o
+// (P2.5): csr_unit restores mstatus and fetch restarts at mepc.
+//
+// Interrupt (P2.5): when hazard_unit takes an interrupt on the instruction in
+// MEM (intr_i), that instruction neither commits nor traps: it makes no
+// memory access, no CSR change and no trap report of its own, and it is
+// dropped before WB. It re-executes after the handler returns.
 
 `default_nettype none
 
@@ -28,6 +34,7 @@ module mem_stage
 (
   input  logic       valid_i,
   input  ex_mem_t    ex_mem_i,
+  input  logic       intr_i,        // an interrupt is taken on this instruction
 
   // Data memory request
   output logic       dmem_req_o,
@@ -42,6 +49,7 @@ module mem_stage
   output csr_addr_t  csr_waddr_o,
   output word_t      csr_wdata_o,
   output logic [4:0] fflags_o,
+  output logic       mret_o,
 
   // Commit-point trap
   output logic       trap_o,
@@ -92,12 +100,12 @@ module mem_stage
     end
   end
 
-  assign trap_o       = valid_i && exc.valid;
+  assign trap_o       = valid_i && exc.valid && !intr_i;
   assign trap_cause_o = exc.cause;
   assign trap_pc_o    = ex_mem_i.pc;
   assign trap_tval_o  = exc.tval;
 
-  assign commit_o     = valid_i && !exc.valid;
+  assign commit_o     = valid_i && !exc.valid && !intr_i;
   assign csr_we_o     = commit_o && ex_mem_i.csr_we;
   assign csr_waddr_o  = ex_mem_i.csr_addr;
   always_comb begin
@@ -108,10 +116,11 @@ module mem_stage
     endcase
   end
   assign fflags_o     = commit_o ? ex_mem_i.fflags : 5'b00000;
+  assign mret_o       = commit_o && ex_mem_i.mret;
 
   // ---- Data memory request ------------------------------------------------------------
 
-  assign dmem_req_o   = valid_i && mem_access && !exc.valid;
+  assign dmem_req_o   = commit_o && mem_access;
   assign dmem_we_o    = ex_mem_i.mem_write;
   assign dmem_be_o    = size_mask << offset;
   assign dmem_addr_o  = {ex_mem_i.result[XLEN-1:2], 2'b00};

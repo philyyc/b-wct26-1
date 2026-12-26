@@ -1,4 +1,4 @@
-"""Instruction-set simulator and assembler for the pipeline tests (tasks P2.2-P2.4).
+"""Instruction-set simulator and assembler for the pipeline tests (tasks P2.2-P2.5).
 
 The ISS executes one instruction per `step()` and returns what the core must
 report on RVFI when it retires that instruction. It is written independently
@@ -13,13 +13,20 @@ ISA profile of the pipeline (core_pipeline.sv, id_stage.sv):
     (core_top), or PlainCsrs, plain 32-bit registers (core_pipeline, whose CSR
     port the test harness answers). An access to a CSR that does not exist,
     or a write to a read-only one, raises illegal-instruction.
-  - MRET and Xtrig raise illegal-instruction until the tasks that add their
-    units (P2.5, P2.6).
+  - Xtrig raises illegal-instruction until P2.6 adds its port.
   - Exceptions: illegal instruction (mtval = word), ECALL (0), EBREAK (pc),
     instruction-address-misaligned on a taken jump/branch (target),
     load/store-address-misaligned (address). A trapping instruction writes
-    nothing; the next PC is `trap_vector(pc)`, supplied by the test (the
-    pipeline's trap_vector_i comes from outside).
+    nothing. Trap entry (P2.5) updates the CSR model (MachineCsrs: mepc,
+    mcause, mtval, mstatus.MIE/MPIE); the next PC is `trap_vector(pc)` when
+    the test supplies one (core_pipeline, whose trap_vector_i comes from the
+    test), else mtvec.
+  - MRET (P2.5) returns to mepc; MachineCsrs restores MIE from MPIE.
+  - Interrupts (P2.5) are not instructions: the test calls `interrupt()` when
+    the core takes one, which checks that the CSR model allows it (MIE, mie,
+    and the mip the core saw) and performs the trap entry before the next
+    instruction, which then never executes at that point (it re-executes
+    after the handler returns).
 
 The assembler builds test programs with labels resolved at the end.
 """
@@ -32,6 +39,11 @@ from typing import Callable
 import rv32_ref as ref
 from rv32_ref import MASK32, sext, to_signed
 
+# mcause interrupt codes (bit 31 set in mcause)
+IRQ_MTI = 7
+IRQ_MEI = 11
+INTR_BIT = 1 << 31
+
 # mcause exception codes (core_pkg::exc_cause_e)
 EXC_INSN_MISALIGNED = 0
 EXC_ILLEGAL_INSN = 2
@@ -41,7 +53,7 @@ EXC_STORE_MISALIGNED = 6
 EXC_ECALL_M = 11
 
 # Classes decoded as illegal until their units exist.
-NOT_YET_SUPPORTED = {"mret"} | {f"trig.{n}" for n in ref.XTRIG_OPS.values()}
+NOT_YET_SUPPORTED = {f"trig.{n}" for n in ref.XTRIG_OPS.values()}
 
 CSR_INSNS = {"csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"}
 
@@ -117,6 +129,7 @@ class Retire:
     xu: tuple[int, int] | None = None   # (unit, op) for an instruction on the xu port
     is_csr: bool = False            # a CSR instruction (legal encoding; it serialises)
     csr_wr: bool = False            # it wrote a CSR
+    mret: bool = False              # MRET (redirects at the commit point, like a trap)
 
     RVFI_FIELDS = ("pc_rdata", "insn", "pc_wdata", "trap", "intr", "rs1_addr", "rs2_addr",
                    "rs1_rdata", "rs2_rdata", "rd_addr", "rd_wdata", "mem_addr", "mem_rmask",
@@ -182,14 +195,25 @@ class PlainCsrs:
     def retire(self, wrote_instret: bool) -> None:
         pass
 
+    def trap(self, cause: int, pc: int, tval: int) -> None:
+        pass                                  # the test plays the trap unit
+
+    def mret(self) -> int:
+        return self.regs.get(CSR["mepc"], 0) & ~3 & MASK32
+
+    def mtvec_target(self) -> int:
+        raise AssertionError("PlainCsrs has no mtvec: the test supplies the trap vector")
+
 
 class MachineCsrs:
     """The machine-mode CSRs of the core (csr_unit.sv), written from the spec.
 
     Fields: mstatus MIE/MPIE (MPP reads 11), mie MTIE/MEIE, mtvec BASE (direct
     mode), mepc[31:2], mscratch, mcause, mtval, fflags/frm/fcsr; misa = RV32IM;
-    mip reads the interrupt lines (0 here); the hpm counters and the ID CSRs
-    read 0. Counters:
+    mip reads the interrupt lines as the core saw them in the reading
+    instruction's EX cycle (`mip_at(cycle)`, from the test); the hpm counters
+    and the ID CSRs read 0. Trap entry and MRET as the privileged spec
+    defines them, with direct-mode mtvec. Counters:
       - mcycle counts clock cycles from reset: it reads `ex_cycle` (the cycle,
         counted from the first cycle after reset, in which the reading
         instruction is in EX) plus any offset set by a write. A write at the
@@ -200,13 +224,14 @@ class MachineCsrs:
 
     MISA = (1 << 30) | (1 << 8) | (1 << 12)          # RV32, I, M
 
-    def __init__(self) -> None:
+    def __init__(self, mtvec: int = 0, mip_at: Callable[[int], int] | None = None) -> None:
         self.mie = self.mpie = 0                        # mstatus
         self.mtie = self.meie = 0                       # mie
-        self.mtvec = self.mscratch = self.mepc = self.mcause = self.mtval = 0
+        self.mtvec = mtvec                              # reset value (core_top MTVEC_RESET)
+        self.mscratch = self.mepc = self.mcause = self.mtval = 0
         self.fflags = 0
         self.frm = 0
-        self.mip = 0
+        self.mip_at = mip_at or (lambda t: 0)
         self.cycle_base, self.cycle_at = 0, 0           # mcycle = base + (t - at)
         self.instret = 0
 
@@ -228,7 +253,8 @@ class MachineCsrs:
         if addr == c["mie"]:
             return self.meie << 11 | self.mtie << 7
         if addr == c["mip"]:
-            return self.mip
+            assert ex_cycle is not None, "reading mip needs the cycle of EX"
+            return self.mip_at(ex_cycle)
         if addr in (c["mtvec"], c["mscratch"], c["mepc"], c["mcause"], c["mtval"]):
             name = next(k for k, v in c.items() if v == addr)
             return getattr(self, name)
@@ -274,12 +300,33 @@ class MachineCsrs:
         if not wrote_instret:
             self.instret = (self.instret + 1) % (1 << 64)
 
+    def trap(self, cause: int, pc: int, tval: int) -> None:
+        self.mepc, self.mcause, self.mtval = pc & ~3 & MASK32, cause, tval & MASK32
+        self.mpie, self.mie = self.mie, 0
+
+    def mret(self) -> int:
+        self.mie, self.mpie = self.mpie, 1
+        return self.mepc
+
+    def mtvec_target(self) -> int:
+        return self.mtvec
+
+    def irq_cause(self, mip: int) -> int | None:
+        """The interrupt to take with these pending lines, or None: MEI before MTI."""
+        if not self.mie:
+            return None
+        if self.meie and mip >> IRQ_MEI & 1:
+            return IRQ_MEI
+        if self.mtie and mip >> IRQ_MTI & 1:
+            return IRQ_MTI
+        return None
+
 
 # ---- ISS -------------------------------------------------------------------------------------
 
 
 class Rv32Iss:
-    def __init__(self, mem: Memory, pc: int, trap_vector: Callable[[int], int],
+    def __init__(self, mem: Memory, pc: int, trap_vector: Callable[[int], int] | None,
                  csrs: PlainCsrs | MachineCsrs | None = None) -> None:
         self.mem = mem
         self.pc = pc
@@ -298,8 +345,21 @@ class Rv32Iss:
         r.mem_addr = r.mem_rmask = r.mem_wmask = r.mem_rdata = r.mem_wdata = 0
         r.redirect = False
         r.load_rd = 0
-        r.pc_wdata = self.trap_vector(r.pc_rdata) & MASK32
+        self.csrs.trap(cause, r.pc_rdata, r.tval)
+        r.pc_wdata = self._vector(r.pc_rdata)
         return r
+
+    def _vector(self, pc: int) -> int:
+        if self.trap_vector is not None:
+            return self.trap_vector(pc) & MASK32
+        return self.csrs.mtvec_target()
+
+    def interrupt(self, cause: int, vector: int | None = None) -> None:
+        """Take interrupt `cause` before the next instruction (which does not
+        execute now). `vector` overrides the trap vector (core_pipeline tests)."""
+        self.csrs.trap(INTR_BIT | cause, self.pc, 0)
+        self.pc = vector if vector is not None else self._vector(self.pc)
+        self.in_handler = True
 
     def step(self, ex_cycle: int | None = None) -> Retire:
         """Execute one instruction. `ex_cycle` is the cycle it spent in EX (needed
@@ -404,6 +464,8 @@ class Rv32Iss:
                 new = {"w": src, "s": old | src, "c": old & ~src & MASK32}[name[4]]
                 self.csrs.write(addr, new, self.ex_cycle)
                 r.csr_wr = True
+        elif name == "mret":
+            next_pc, r.mret = self.csrs.mret(), True
         elif name in ("fence", "wfi"):
             pass
         else:

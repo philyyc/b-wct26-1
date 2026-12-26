@@ -1,6 +1,6 @@
 # System Architecture Specification
 
-**Version:** 0.97 (draft for review; frozen at Gate G2)
+**Version:** 0.98 (draft for review; frozen at Gate G2)
 **Task:** P1.1 of the [execution plan](execution_plan.md), together with [xtrig_isa_spec.md](xtrig_isa_spec.md)
 **Scope:** the RV32IM + Zicsr + Zfinx core, its FPU, the `Xtrig` coprocessor and the rules that keep all three timeable and verifiable
 
@@ -139,6 +139,8 @@ The coprocessor's port is the same `xu` port, exported from the core top level. 
 
 - **Exceptions:** illegal instruction (ID), `ecall`/`ebreak` (ID), instruction-address-misaligned on a jump or branch target (EX), load/store misaligned and access fault (MEM). Each is recorded with its instruction and taken at the commit point (MEM). Younger instructions in IF, ID and EX are flushed, and a multi-cycle operation in flight in EX is **killed**.
 - **Interrupts** (timer, external) are taken on the oldest uncommitted instruction. If that instruction is waiting in EX for a multi-cycle unit, the unit is killed and `mepc` points to the instruction, which re-executes after `mret`. Interrupt latency therefore does not depend on `Xtrig` latency. This is safe because units have no state (P8).
+- **As built (P2.5).** The trap unit is part of `csr_unit`: trap entry (`mepc`, `mcause`, `mtval`, `MPIE ← MIE`, `MIE ← 0`) happens in the cycle the pipeline takes the trap, and the vector is `mtvec` (direct mode, reset to a parameter). The oldest uncommitted instruction is the one in MEM, or, when MEM is empty, the one in EX. It does not execute and never retires, and the interrupt takes priority over its own exception. The interrupt lines are level-sensitive and registered into `mip`, and the pending signal is computed from registers only: an interrupt is taken in the cycle after its line rises, and the handler's first instruction retires 5 cycles later. MEI has priority over MTI.
+- **`mret`** acts at the commit point, like a trap: `MIE ← MPIE`, `MPIE ← 1`, and fetch restarts at `mepc`, with the younger instructions squashed. WFI is a no-op.
 - Floating-point exceptions never trap. They only set flags.
 
 ### 5.6 RVFI
@@ -348,3 +350,4 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8, AD9 and AD10 on 202
 | 0.95 | 2026-12-20 | §5.1 and §12: AD10 (no load-data forwarding, 2-cycle load-use) added and confirmed. §9: first `make timing` results |
 | 0.96 | 2026-12-25 | §5.3: integer units of P2.3 (`core_top`, `xu_router`, multiplier and divider latencies). §9: `make timing` on `core_top`, and the ALU result-mux structure it led to |
 | 0.97 | 2026-12-26 | §4, §5.1 and §5.4 (P2.4): CSR writes, `fflags` accrual and `minstret` at the commit point (MEM) instead of WB; CSR serialisation by waiting in ID while EX holds an instruction or a CSR write is in EX or MEM, instead of waiting for an empty pipeline; counter write semantics |
+| 0.98 | 2026-12-26 | §5.5 (P2.5): traps and interrupts as built (trap unit in `csr_unit`, the victim in MEM or EX, registered interrupt lines, `mret` at the commit point, WFI a no-op) |

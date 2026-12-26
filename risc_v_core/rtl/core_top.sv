@@ -1,4 +1,4 @@
-// Top level of the RV32IM + Zicsr core (tasks P2.3, P2.4; architecture spec §5).
+// Top level of the RV32IM + Zicsr core (tasks P2.3-P2.5; architecture spec §5).
 //
 // Composes the 5-stage pipeline with the units around it:
 //   core_pipeline  the pipeline (fetch, decode, forwarding, hazards, EX hold,
@@ -7,12 +7,15 @@
 //                  instruction in EX
 //   mul_unit       MUL, MULH, MULHSU, MULHU: latency 3
 //   div_unit       DIV, DIVU, REM, REMU: latency 35
-//   csr_unit       the CSR file (P2.4): machine-mode CSRs, counters, fcsr
+//   csr_unit       the CSR file (P2.4): machine-mode CSRs, counters, fcsr;
+//                  and the trap unit (P2.5): trap entry, MRET, interrupts
 //
-// Later tasks add the trap unit (P2.5), the exported
-// coprocessor port (P2.6) and the FPU (Phase 3). Until the trap unit exists,
-// the pipeline's trap port is a port of this module (core_pipeline.sv
-// describes it), as are the memory ports.
+// Later tasks add the exported coprocessor port (P2.6) and the FPU (Phase 3).
+//
+// Interrupts (P2.5): timer_irq_i and ext_irq_i are level-sensitive and
+// synchronous to clk_i (machine timer and external interrupt lines, mip.MTIP
+// and mip.MEIP). A source holds its line high until software clears the
+// cause at the source.
 //
 // Timing (core_pipeline.sv): one instruction per cycle without hazards. An M
 // instruction holds EX for its unit's latency, so it costs 3 (multiply) or 35
@@ -20,14 +23,16 @@
 // ALU result.
 //
 // Parameters:
-//   RESET_PC  first fetch address after reset (4-byte aligned)
+//   RESET_PC     first fetch address after reset (4-byte aligned)
+//   MTVEC_RESET  mtvec after reset: the trap vector until software sets it
 
 `default_nettype none
 
 module core_top
   import core_pkg::*;
 #(
-  parameter word_t RESET_PC = 32'h0000_0000
+  parameter word_t RESET_PC    = 32'h0000_0000,
+  parameter word_t MTVEC_RESET = 32'h0000_0000
 ) (
   input  logic        clk_i,
   input  logic        rst_i,
@@ -45,12 +50,9 @@ module core_top
   output word_t       dmem_wdata_o,
   input  word_t       dmem_rdata_i,
 
-  // Commit-point trap (to the trap unit, P2.5)
-  output logic        trap_o,
-  output exc_cause_e  trap_cause_o,
-  output word_t       trap_pc_o,
-  output word_t       trap_tval_o,
-  input  word_t       trap_vector_i
+  // Interrupt lines
+  input  logic        timer_irq_i,
+  input  logic        ext_irq_i
 
 `ifdef RISCV_FORMAL
   ,
@@ -119,6 +121,18 @@ module core_top
   logic [4:0] commit_fflags;
   rm_t        frm;
 
+  // ---- Trap port --------------------------------------------------------------------
+
+  logic       trap;
+  logic       trap_intr;
+  exc_cause_e trap_cause;
+  word_t      trap_pc;
+  word_t      trap_tval;
+  word_t      trap_vector;
+  logic       mret;
+  word_t      mret_target;
+  logic       irq;
+
   // ---- Pipeline -----------------------------------------------------------------------
 
   core_pipeline #(
@@ -135,11 +149,15 @@ module core_top
     .dmem_addr_o      (dmem_addr_o),
     .dmem_wdata_o     (dmem_wdata_o),
     .dmem_rdata_i     (dmem_rdata_i),
-    .trap_o           (trap_o),
-    .trap_cause_o     (trap_cause_o),
-    .trap_pc_o        (trap_pc_o),
-    .trap_tval_o      (trap_tval_o),
-    .trap_vector_i    (trap_vector_i),
+    .trap_o           (trap),
+    .trap_intr_o      (trap_intr),
+    .trap_cause_o     (trap_cause),
+    .trap_pc_o        (trap_pc),
+    .trap_tval_o      (trap_tval),
+    .trap_vector_i    (trap_vector),
+    .mret_o           (mret),
+    .mret_target_i    (mret_target),
+    .irq_i            (irq),
     .csr_addr_o       (csr_addr),
     .csr_rdata_i      (csr_rdata),
     .commit_o         (commit),
@@ -186,19 +204,32 @@ module core_top
 `endif
   );
 
-  // ---- CSR file -----------------------------------------------------------------------
+  // ---- CSR file and trap unit --------------------------------------------------------
 
-  csr_unit u_csr_unit (
-    .clk_i     (clk_i),
-    .rst_i     (rst_i),
-    .rd_addr_i (csr_addr),
-    .rd_data_o (csr_rdata),
-    .we_i      (csr_we),
-    .waddr_i   (csr_waddr),
-    .wdata_i   (csr_wdata),
-    .retire_i  (commit),
-    .fflags_i  (commit_fflags),
-    .frm_o     (frm)
+  csr_unit #(
+    .MTVEC_RESET (MTVEC_RESET)
+  ) u_csr_unit (
+    .clk_i         (clk_i),
+    .rst_i         (rst_i),
+    .rd_addr_i     (csr_addr),
+    .rd_data_o     (csr_rdata),
+    .we_i          (csr_we),
+    .waddr_i       (csr_waddr),
+    .wdata_i       (csr_wdata),
+    .retire_i      (commit),
+    .fflags_i      (commit_fflags),
+    .trap_i        (trap),
+    .trap_intr_i   (trap_intr),
+    .trap_cause_i  (trap_cause),
+    .trap_pc_i     (trap_pc),
+    .trap_tval_i   (trap_tval),
+    .mret_i        (mret),
+    .trap_vector_o (trap_vector),
+    .mret_target_o (mret_target),
+    .timer_irq_i   (timer_irq_i),
+    .ext_irq_i     (ext_irq_i),
+    .irq_o         (irq),
+    .frm_o         (frm)
   );
 
   // ---- Units --------------------------------------------------------------------------

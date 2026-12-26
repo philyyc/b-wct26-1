@@ -348,12 +348,14 @@ package core_pkg;
     FWD_WB  = 2'd2
   } fwd_sel_e;
 
-  // Next fetch address: sequential, a taken branch or jump in EX, or a trap
-  // taken at the commit point (MEM).
+  // Next fetch address: sequential, a taken branch or jump in EX, a trap
+  // (exception or interrupt) taken at the commit point, or the return address
+  // of an MRET committing in MEM (P2.5).
   typedef enum logic [1:0] {
     PC_SEQ    = 2'd0,
     PC_BRANCH = 2'd1,
-    PC_TRAP   = 2'd2
+    PC_TRAP   = 2'd2,
+    PC_MRET   = 2'd3
   } pc_sel_e;
 
   // ---- Pipeline-register payloads -------------------------------------------------
@@ -394,6 +396,7 @@ package core_pkg;
     csr_op_e    csr_op;
     logic       csr_use_imm;   // write operand is imm (uimm), not rs1
     csr_addr_t  csr_addr;
+    logic       mret;          // MRET (P2.5): returns to mepc when it commits
     exc_t       exc;
   } id_ex_t;
 
@@ -412,6 +415,7 @@ package core_pkg;
     csr_op_e    csr_op;        // ... of operand store_data into the old value, result
     csr_addr_t  csr_addr;
     logic [4:0] fflags;        // exception flags from the xu response, accrued at commit
+    logic       mret;
     exc_t       exc;
   } ex_mem_t;
 

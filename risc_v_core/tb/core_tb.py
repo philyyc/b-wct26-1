@@ -1,13 +1,27 @@
-"""Lock-step harness for the core's pipeline tests (tasks P2.2-P2.4).
+"""Lock-step harness for the core's pipeline tests (tasks P2.2-P2.5).
 
 Used by test_core_pipeline.py (core_pipeline with a Python xu stub) and by
 test_core_top.py (core_top, with the real multiplier and divider):
 
   - The harness models the instruction and data memories (synchronous,
-    one-cycle read latency, instruction data held while imem_req_o is low) and
-    the trap unit: trap_vector_i is either a fixed handler address or, in
-    "skip" mode, the trapping instruction's PC + 4, so random programs can
-    continue past any exception.
+    one-cycle read latency, instruction data held while imem_req_o is low).
+    With core_pipeline it also plays the trap unit: trap_vector_i is either a
+    fixed handler address or, in "skip" mode, the trapping instruction's
+    PC + 4, so random programs can continue past any exception; for an
+    interrupt it is the victim's own PC (it re-executes at once), and
+    mret_target_i is the model CSR file's mepc. With core_top the trap unit
+    is csr_unit: mtvec resets to TRAP_HANDLER, where the harness loads a
+    handler that skips the trapping instruction (mepc + 4) or, for an
+    interrupt, returns to the victim, preserving every register.
+  - Interrupts (P2.5): with core_pipeline, irq_i is pulsed at random; with
+    core_top, a device model raises timer_irq_i and ext_irq_i at random and
+    lowers a line when its interrupt is taken (the acknowledge a handler
+    would do at the source). Each interrupt taken is checked against the ISS
+    (allowed by MIE, mie and the lines as mip saw them; MEI before MTI; at
+    the victim's PC, the next instruction in program order), no instruction
+    may commit while the ISS says an interrupt is pending and enabled, and
+    the handler's first instruction retires exactly 5 cycles after it is
+    taken (plus its xu wait).
   - The core is built with RISCV_FORMAL. Every retirement on RVFI is checked in
     lock-step against rv32_iss.Rv32Iss: all RVFI fields, so register values
     after forwarding (rs1/rs2_rdata), results, next PC, memory accesses and
@@ -29,7 +43,8 @@ test_core_top.py (core_top, with the real multiplier and divider):
     instruction later (load data reaches readers through the register file,
     AD10); 3 after a taken branch or jump (2 bubbles); 4 after a trap (3
     bubbles); for a CSR instruction at least 2 (it waits for EX to empty), and
-    3 after a CSR write (the next instruction waits for its commit); plus,
+    3 after a CSR write (the next instruction waits for its commit); 4 after
+    MRET; 5 from an interrupt being taken; plus,
     for an instruction on the xu port, the cycles the unit
     kept it waiting: W + L, the cycles of request back-pressure and the
     latency (for core_top, L = 3 for a multiply and 35 for a divide, W = 0).
@@ -52,13 +67,13 @@ from cocotb.clock import Clock
 from cocotb.triggers import ReadOnly, RisingEdge, Timer
 
 import rv32_ref as ref
-from rv32_iss import (CSR, EBREAK, ECALL, FENCE, HALT_WORD, MRET, WFI, Asm, MachineCsrs,
-                      Memory, PlainCsrs, Retire, Rv32Iss, reads_for_stall)
+from rv32_iss import (CSR, EBREAK, ECALL, FENCE, HALT_WORD, IRQ_MEI, IRQ_MTI, MRET, WFI, Asm,
+                      MachineCsrs, Memory, PlainCsrs, Retire, Rv32Iss, reads_for_stall)
 from xu_port import XuProtocolChecker, XuSignals, XuStub
 
 CLK_PERIOD_NS = 10
 RESET_PC = 0x0000_0000
-TRAP_HANDLER = 0x0000_8000     # fixed-vector mode
+TRAP_HANDLER = 0x0000_8000     # fixed-vector mode; core_top's MTVEC_RESET
 DATA_BASE = 0x0001_0000        # data region (never executed)
 DATA_WORDS = 1024
 DATA_REG = 31                  # random programs keep the data base here
@@ -75,6 +90,22 @@ def xu_compute(unit: int, op: int, a: int, b: int, rm: int) -> tuple[int, int]:
     if unit not in names or op >= 4 or rm != 0:
         raise AssertionError(f"xu request to unit {unit} with op {op}, rm {rm}")
     return ref.muldiv(names[unit][op], a, b), 0
+
+
+def skip_handler() -> list[int]:
+    """The default trap handler for core_top: resume after the trapping
+    instruction, or at the victim of an interrupt. x1 is saved in mscratch."""
+    h = Asm(base=TRAP_HANDLER)
+    h.csr("csrrw", 1, "mscratch", 1)
+    h.csr("csrrs", 1, "mcause", 0)
+    h.branch("blt", 1, 0, "return")        # interrupt (mcause bit 31): return to mepc
+    h.csr("csrrs", 1, "mepc", 0)
+    h.addi(1, 1, 4)
+    h.csr("csrrw", 0, "mepc", 1)
+    h.label("return")
+    h.csr("csrrw", 1, "mscratch", 1)
+    h.word(MRET)
+    return h.assemble()
 
 
 # ---- CSR port responder (core_pipeline) ----------------------------------------------------
@@ -121,8 +152,11 @@ class Harness:
 
     Args:
         program:    words at RESET_PC.
-        trap_mode:  "skip" (vector = trapping PC + 4) or "fixed" (TRAP_HANDLER).
-        handler:    words at TRAP_HANDLER.
+        trap_mode:  core_pipeline: "skip" (vector = trapping PC + 4) or "fixed"
+                    (TRAP_HANDLER). core_top: mtvec (reset to TRAP_HANDLER).
+        handler:    words at TRAP_HANDLER (core_top default: skip_handler()).
+        p_irq:      per cycle, the probability of an irq_i pulse (core_pipeline)
+                    or of raising each low interrupt line (core_top).
         xu:         "stub" (core_pipeline: XuStub on the xu port) or "units"
                     (core_top: the real units, the port watched inside).
         stub_kw:    XuStub options (l_max, p_busy, max_req_wait).
@@ -130,18 +164,35 @@ class Harness:
 
     def __init__(self, dut, program: list[int], *, trap_mode: str = "skip",
                  handler: list[int] | None = None, data_seed: int = 1, xu: str = "stub",
-                 stub_kw: dict | None = None) -> None:
+                 stub_kw: dict | None = None, p_irq: float = 0.0) -> None:
         self.dut = dut
+        self.units = xu == "units"
         self.mem = Memory()
         self.mem.load_program(RESET_PC, program)
         drng = random.Random(data_seed)
         self.mem.load_program(DATA_BASE, [drng.getrandbits(32) for _ in range(DATA_WORDS)])
+        if handler is None and self.units:
+            handler = skip_handler()
         if handler is not None:
             self.mem.load_program(TRAP_HANDLER, handler)
         self.trap_mode = trap_mode
         self.csr_port = CsrResponder(dut) if xu == "stub" else None
-        self.iss = Rv32Iss(self.mem.copy(), RESET_PC, self.vector,
-                           PlainCsrs() if xu == "stub" else MachineCsrs())
+        # Interrupt lines: the value driven in each cycle (core_top: mip bits;
+        # core_pipeline: irq_i).
+        self.p_irq = p_irq
+        self.irq_rng = random.Random(data_seed ^ 0x1A7)
+        self.irq_lines = 0
+        self.irq_hist: list[int] = []
+        self.irq_raised: dict[int, int] = {}     # line -> cycle it went high
+        self.irq_ack = 0
+        self.intr_cycle: int | None = None       # an interrupt taken since the last retirement
+        self.intr_latency: list[tuple[int, int]] = []   # (cycles from the line rising, victim pc)
+        self.tp = dut.u_core_pipeline if self.units else dut   # trap port
+        if self.units:
+            self.iss = Rv32Iss(self.mem.copy(), RESET_PC, None,
+                               MachineCsrs(mtvec=TRAP_HANDLER, mip_at=self.mip_at))
+        else:
+            self.iss = Rv32Iss(self.mem.copy(), RESET_PC, self.vector, PlainCsrs())
         self.retired: list[Retire] = []
         self.cycle = 0
         self.last_retire_cycle: int | None = None
@@ -170,13 +221,76 @@ class Harness:
     def vector(self, trap_pc: int) -> int:
         return (trap_pc + 4) & ref.MASK32 if self.trap_mode == "skip" else TRAP_HANDLER
 
+    def mip_at(self, cycle: int) -> int:
+        """mip in a cycle (core_top): the lines of the cycle before (registered)."""
+        return self.irq_hist[cycle - 1] if 1 <= cycle <= len(self.irq_hist) else 0
+
+    def irq_pending(self, cycle: int) -> bool:
+        """An enabled interrupt is pending in `cycle`, by the ISS's CSR state."""
+        if self.units:
+            return self.iss.csrs.irq_cause(self.mip_at(cycle)) is not None
+        return 0 <= cycle < len(self.irq_hist) and self.irq_hist[cycle] != 0
+
+    def drive_irq(self) -> None:
+        """After a clock edge: the interrupt lines for the new cycle."""
+        rng, dut = self.irq_rng, self.dut
+        if self.units:
+            for line in (IRQ_MTI, IRQ_MEI):
+                bit = 1 << line
+                if self.irq_ack == line:
+                    self.irq_lines &= ~bit
+                elif not self.irq_lines & bit and rng.random() < self.p_irq:
+                    self.irq_lines |= bit
+                    self.irq_raised[line] = self.cycle
+            self.irq_ack = 0
+            dut.timer_irq_i.value = self.irq_lines >> IRQ_MTI & 1
+            dut.ext_irq_i.value = self.irq_lines >> IRQ_MEI & 1
+        else:
+            # As csr_unit clears mstatus.MIE on trap entry: no new interrupt
+            # until the handler's first instruction has retired.
+            self.irq_lines = int(self.intr_cycle is None and rng.random() < self.p_irq)
+            dut.irq_i.value = self.irq_lines
+
+    def take_interrupt(self) -> None:
+        """The core takes an interrupt in this cycle: check it and enter it in the ISS."""
+        t, iss = self.cycle, self.iss
+        pc = int(self.tp.trap_pc_o.value)
+        assert pc == iss.pc, (f"cycle {t}: interrupt taken at pc {pc:#x}; the next "
+                              f"instruction in program order is at {iss.pc:#x}")
+        if self.units:
+            cause = iss.csrs.irq_cause(self.mip_at(t))
+            assert cause is not None, f"cycle {t}: interrupt taken with none pending and enabled"
+            mip = self.mip_at(t)
+            if mip >> IRQ_MTI & 1 and mip >> IRQ_MEI & 1 and iss.csrs.mtie and iss.csrs.meie:
+                self.stats["intr_both"] += 1             # priority: MEI first
+            iss.interrupt(cause)
+            self.irq_ack = cause
+            self.intr_latency.append((t - self.irq_raised[cause], pc))
+            self.stats[f"intr_{cause}"] += 1
+        else:
+            assert self.irq_hist[t], f"cycle {t}: interrupt taken without irq_i"
+            iss.interrupt(IRQ_MEI, vector=pc)
+            self.stats["intr"] += 1
+        # Every instruction not yet retired is squashed: so are its xu operation
+        # (killed if in flight) and its response, if any.
+        self.xu_requests.clear()
+        if self.stub is not None:
+            self.stub.done.clear()
+        self.intr_cycle = t
+
     async def reset(self) -> None:
         dut = self.dut
         cocotb.start_soon(Clock(dut.clk_i, CLK_PERIOD_NS, unit="ns").start())
         dut.rst_i.value = 1
         dut.imem_rdata_i.value = 0
         dut.dmem_rdata_i.value = 0
-        dut.trap_vector_i.value = 0
+        if self.units:
+            dut.timer_irq_i.value = 0
+            dut.ext_irq_i.value = 0
+        else:
+            dut.trap_vector_i.value = 0
+            dut.mret_target_i.value = 0
+            dut.irq_i.value = 0
         if self.stub is not None:
             self.stub.reset()
         if self.csr_port is not None:
@@ -205,11 +319,16 @@ class Harness:
                 self.stub.sample(xs)
             if self.csr_port is not None:
                 self.csr_port.sample()
-            # The instruction in WB retires before the one raising trap_o in MEM.
+            self.irq_hist.append(self.irq_lines)
+            # The instruction in WB retires before the one raising trap_o in MEM
+            # (or taken by an interrupt in MEM or EX).
             done = self.check_retirement()
-            trap = self.sample_trap()
-            if trap is not None:
-                self.pending_traps.append(trap)
+            if int(self.tp.trap_o.value) and int(self.tp.trap_intr_o.value):
+                self.take_interrupt()
+            else:
+                trap = self.sample_trap()
+                if trap is not None:
+                    self.pending_traps.append(trap)
             await RisingEdge(dut.clk_i)
             self.cycle += 1
             if done:
@@ -230,31 +349,42 @@ class Harness:
                     self.mem.write(addr, wdata, be)
                 else:
                     dut.dmem_rdata_i.value = self.mem.read(addr)
-            dut.trap_vector_i.value = self.vector(int(dut.trap_pc_o.value))
+            self.drive_irq()
             if self.stub is not None:
                 self.stub.drive()
             if self.csr_port is not None:
                 self.csr_port.drive()
+                # The trap unit: trap_pc_o comes from registers. With irq_i high,
+                # a trap taken now is an interrupt: its victim re-executes.
+                trap_pc = int(dut.trap_pc_o.value)
+                dut.trap_vector_i.value = trap_pc if self.irq_lines else self.vector(trap_pc)
+                dut.mret_target_i.value = self.csr_port.csrs.mret()
         assert not self.xu_requests, f"xu requests with no retirement: {self.xu_requests}"
         # Kinds without the "+csr" suffix: every gap of that kind.
         for kind, n in list(self.stats.items()):
             if kind.endswith("+csr"):
                 self.stats[kind[:-4] + "_all"] += n
-        for kind in ("seq", "taken", "trap", "load_use_1", "load_use_2", "after_csr_write"):
+        for kind in ("seq", "taken", "trap", "load_use_1", "load_use_2", "after_csr_write",
+                     "mret"):
             self.stats[kind + "_all"] += self.stats[kind]
         self.check_memory()
         return self.retired
 
     def sample_trap(self):
-        if int(self.dut.trap_o.value):
-            return (int(self.dut.trap_cause_o.value), int(self.dut.trap_pc_o.value),
-                    int(self.dut.trap_tval_o.value))
+        tp = self.tp
+        if int(tp.trap_o.value):
+            return (int(tp.trap_cause_o.value), int(tp.trap_pc_o.value),
+                    int(tp.trap_tval_o.value))
         return None
 
     def check_retirement(self) -> bool:
         dut = self.dut
         if not int(dut.rvfi_valid_o.value):
             return False
+        # It committed in the previous cycle: no interrupt may have been pending.
+        assert not self.irq_pending(self.cycle - 1), (
+            f"cycle {self.cycle - 1}: an instruction committed (pc {self.iss.pc:#x}) while an "
+            f"enabled interrupt was pending")
         # The retiring instruction was in EX two cycles ago (a CSR instruction
         # is never held in EX).
         exp = self.iss.step(ex_cycle=self.cycle - 2)
@@ -321,7 +451,14 @@ class Harness:
         cycles: those it waited in EX for its unit.
         """
         gap = None if self.last_retire_cycle is None else self.cycle - self.last_retire_cycle
-        if gap is not None:
+        if self.intr_cycle is not None:
+            # The handler's first instruction, fetched after the interrupt.
+            gap = self.cycle - self.intr_cycle
+            self.intr_cycle = None
+            self.stats["intr_gap"] += 1
+            assert gap == 5 + extra, (f"{where}: {gap} cycles after the interrupt was taken, "
+                                      f"expected {5 + extra}")
+        elif gap is not None:
             prev = self.retired[-1]
             prev2 = self.retired[-2] if len(self.retired) >= 2 else None
             regs, exact = reads_for_stall(exp.insn)
@@ -332,6 +469,8 @@ class Harness:
                 far = prev2.load_rd
             if prev.trap:
                 allowed, kind = {4}, "trap"
+            elif prev.mret:
+                allowed, kind = {4}, "mret"
             elif prev.redirect:
                 allowed, kind = {3}, "taken"
             elif not exact and (near or far):
@@ -513,16 +652,16 @@ def csr_hazard_program(rng: random.Random, csrs=("mscratch", "mtval")) -> Asm:
 POOL = [1, 2, 3, 4, 5, 6, 7, 8]
 R_OPS = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
 I_OPS = ["addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai"]
-# Words that trap: ECALL, EBREAK, not-yet-supported MRET and Xtrig, a write to a
+# Words that trap: ECALL, EBREAK, not-yet-supported Xtrig, a write to a
 # read-only CSR (csrrw a0, mhartid, a0), an access to a CSR that does not exist
 # (csrr a0, 0x7C0), and illegal words.
-TRAP_WORDS = [ECALL, EBREAK, MRET, 0xF145_1573, 0x7C00_2573, 0x0000_850B, 0x0000_0000,
-              0xFFFF_FFFF]
+TRAP_WORDS = [ECALL, EBREAK, 0xF145_1573, 0x7C00_2573, 0x0000_850B, 0x0000_0000, 0xFFFF_FFFF]
 
 # CSRs the random programs access: the writable ones (initialised first, as
 # the core does not reset them), counters, read-only ones (a write traps), a
-# read-zero counter, and a CSR that does not exist (traps).
-CSR_INIT = ["mscratch", "mepc", "mcause", "mtval", "mtvec"]
+# read-zero counter, and a CSR that does not exist (traps). mtvec is only
+# read: with core_top it holds the trap handler's address (reset value).
+CSR_INIT = ["mscratch", "mepc", "mcause", "mtval"]
 CSR_POOL = (["mscratch", "mepc", "mcause", "mtval", "mtvec", "fflags", "frm", "fcsr",
              "mstatus", "mie", "mip", "misa", "mstatush", "mcountinhibit",
              "mcycle", "mcycleh", "minstret", "minstreth", "cycle", "instret", "cycleh",
@@ -534,21 +673,36 @@ def random_csr(a: Asm, rng: random.Random, reg) -> None:
     """One random CSR instruction (rs1/uimm = 0 sometimes, so some only read)."""
     name = rng.choice(CSR_OPS)
     src = 0 if rng.random() < 0.25 else (rng.randint(1, 31) if name.endswith("i") else reg())
-    a.csr(name, reg(), rng.choice(CSR_POOL), src)
+    csr = rng.choice(CSR_POOL)
+    if csr == "mtvec":
+        name, src = "csrrs", 0
+    a.csr(name, reg(), csr, src)
+
+
+def enable_interrupts(a: Asm) -> None:
+    """mie.MTIE, mie.MEIE and mstatus.MIE set (uses x1)."""
+    a.li(1, 1 << IRQ_MTI | 1 << IRQ_MEI)
+    a.csr("csrrw", 0, "mie", 1)
+    a.csr("csrrsi", 0, "mstatus", 8)
 
 
 def random_program(rng: random.Random, length: int, *, p_mul: float = 0.0,
-                   p_div: float = 0.0, p_csr: float = 0.0) -> list[int]:
+                   p_div: float = 0.0, p_csr: float = 0.0, irq: bool = False) -> list[int]:
     """A random program that ends: every branch and jump goes forward.
 
     p_mul, p_div and p_csr are the probabilities of a multiply, a divide and a
-    CSR instruction (instead of the RV32I mix) at each instruction.
+    CSR instruction (instead of the RV32I mix) at each instruction. With irq,
+    interrupts are enabled first (core_top). MRET appears in a sequence that
+    sets mepc to a forward target (with mstatus.MIE cleared, so an interrupt
+    cannot overwrite mepc before the MRET).
     """
     a = Asm()
     init_regs(a, rng, range(1, 30))
-    if p_csr:
+    if p_csr or irq:
         for name in CSR_INIT:
             a.csr("csrrw", 0, name, rng.randint(1, 29))
+    if irq:
+        enable_interrupts(a)
     a.li(DATA_REG, DATA_BASE)
     a.li(JALR_REG, 0)
     start = len(a.words)
@@ -605,8 +759,20 @@ def random_program(rng: random.Random, length: int, *, p_mul: float = 0.0,
             off = 4 * rng.randint(2, 7)
             targets.add(auipc_pc + off)
             a.jalr(reg(), JALR_REG, off + rng.choice([0, 0, 0, 1, 2]))
-        elif k < 0.95:
+        elif k < 0.935:
             a.word(rng.choice(TRAP_WORDS))
+        elif k < 0.95:
+            # No target may land inside the sequence (mepc would be stale).
+            while any(t in targets for t in range(a.pc + 4, a.pc + 20, 4)):
+                a.nop()
+            skip = 20 + 4 * rng.randint(0, 3)
+            target = a.pc + skip
+            a.auipc(JALR_REG, 0)
+            a.addi(JALR_REG, JALR_REG, skip)
+            a.csr("csrrci", 0, "mstatus", 8)
+            a.csr("csrrw", 0, "mepc", JALR_REG)
+            a.word(MRET)
+            targets.add(target)
         else:
             a.word(rng.choice([WFI, FENCE]))
     # Forward targets past the end land on padding, then the halt.

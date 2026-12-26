@@ -1,4 +1,4 @@
-// Formal harness for core_pipeline (tasks P2.2-P2.4). Run with `make formal`.
+// Formal harness for core_pipeline (tasks P2.2-P2.5). Run with `make formal`.
 //
 // The pipeline is checked on its own, through its RVFI port (built with
 // RISCV_FORMAL), by bounded model checking from reset. The instruction stream,
@@ -19,7 +19,7 @@
 //       the word fetched from the symbolic address f_addr is always f_word.
 //   A3  f_reg, f_addr and f_word are constants (free inputs held constant;
 //       not anyconst, tool issue TI1). f_reg != x0.
-//   A4  trap_vector_i is 4-byte aligned (mtvec base).
+//   A4  trap_vector_i and mret_target_i are 4-byte aligned (mtvec, mepc).
 //   A5  The xu port's unit rules X1, X3, X4, X6, X9, X10, with latency
 //       1..L_MAX and at most READY_MAX cycles of request back-pressure. The
 //       response flags are free (a unit with exception flags, e.g. Xtrig).
@@ -28,11 +28,15 @@
 //       write, fed back into csr_rdata_i) made the BMC about 10 times slower
 //       at depth 12 and impractical at 16; P10 checks the ordering it would
 //       show through timing instead.
+//   A7  irq_i (an enabled interrupt pending) is free, except that it is low
+//       from the cycle after an interrupt is taken until the next
+//       retirement: trap entry clears mstatus.MIE, so the handler's first
+//       instruction cannot itself be interrupted (csr_unit).
 //
 // Properties:
 //   P1  pc_fwd: each retirement's pc_rdata equals the previous retirement's
 //       pc_wdata. No instruction is lost or duplicated by a stall, branch
-//       flush or trap flush.
+//       flush or trap flush. After an interrupt, see P11.
 //   P2  reg: every value read from f_reg (rvfi_rs1/rs2_rdata) equals the last
 //       value retired to f_reg, or, before any write, the first value read.
 //       Because f_reg is arbitrary, this covers forwarding from MEM and WB,
@@ -42,11 +46,13 @@
 //       word for every address.
 //   P4  order counts retirements from 0; rd_wdata is 0 when rd_addr is 0;
 //       a trapped instruction writes no register and makes no memory access.
-//   P5  trap_o in a cycle <=> the next retirement is trapped, and it reports
+//   P5  trap_o without trap_intr_o (an exception) in a cycle <=> the next
+//       retirement is trapped, and it reports
 //       the PC that trap_pc_o gave. pc_wdata of a trap is the trap vector.
 //       trap_cause_o is one of the six causes the pipeline raises, and
 //       trap_tval_o is the word (illegal), the PC (EBREAK), 0 (ECALL) or a
-//       misaligned target/address. The retirement after a trap has rvfi_intr.
+//       misaligned target/address. The retirement after a trap, and only
+//       that one or the first after an interrupt, has rvfi_intr.
 //   P6  A data-memory request is made only by an instruction that retires in
 //       the next cycle without trapping, and RVFI reports that same access
 //       (read data included).
@@ -54,7 +60,8 @@
 //   P7  Liveness: the first instruction retires within 6 + XU_MAX cycles of
 //       reset, and then one retires at least every 4 + XU_MAX cycles (trap:
 //       4, taken transfer: 3, reader right after a load: 3; an xu instruction
-//       adds up to XU_MAX = READY_MAX + L_MAX cycles of waiting in EX).
+//       adds up to XU_MAX = READY_MAX + L_MAX cycles of waiting in EX). After
+//       an interrupt, see P11.
 //   P8  Every fetch address is 4-byte aligned, including fetches on a path
 //       that is later squashed (a misaligned jump target traps, it is never
 //       fetched).
@@ -62,7 +69,9 @@
 //       every request goes to the multiplier or the divider; each retired M
 //       instruction made exactly one request, whose operands are its
 //       rvfi_rs1/rs2_rdata and whose response is its rvfi_rd_wdata (when rd
-//       is not x0); a retired instruction that is not M made none.
+//       is not x0); a retired instruction that is not M made none. An
+//       interrupt squashes every instruction not yet committed, so their
+//       requests are dropped (an operation in flight is killed).
 //   P10 CSR plumbing (P2.4): commit_o is high exactly in the cycle before a
 //       retirement without a trap. csr_we_o is high exactly before the
 //       retirement of a CSR instruction that writes (CSRRW[I], or CSRRS[I]/
@@ -79,13 +88,25 @@
 //       only after the write has committed, so it decodes with the new frm.
 //       With a CSR file that updates at commit (csr_unit), a read therefore
 //       sees exactly the writes of older instructions.
+//   P11 Interrupts and MRET (P2.5): an interrupt is taken only with irq_i;
+//       no instruction commits while irq_i is high; with irq_i high, one is
+//       taken within 3 cycles once an instruction has retired (MEM and EX
+//       are never both empty for longer). Its trap_pc_o is the PC of the next
+//       instruction in program order (the previous retirement's pc_wdata),
+//       and the next retirement is 5 cycles after it (plus up to XU_MAX if
+//       that instruction waits for an xu unit), at trap_vector_i, with
+//       rvfi_intr. mret_o is high exactly in the cycle
+//       before an MRET retires, and its pc_wdata is mret_target_i.
 //   C1-C9  the core rules of the xu port (xu_port_props, ROLE_CORE).
 //
 // Cover: a load-use stall right after the load (2 bubbles) and one
 // instruction later (1 bubble), a taken transfer, a trap, a store, a value
 // read from f_reg forwarded at distance 1 and 2, an M instruction retired
-// after request back-pressure, an M result read by the next instruction, and
-// an xu instruction killed in its issue cycle, all within the depth.
+// after request back-pressure, an M result read by the next instruction, an
+// xu instruction killed in its issue cycle, a CSR read right after a CSR
+// write, an interrupt killing an operation in flight, an older instruction
+// retiring as an interrupt is taken, a handler entered by an interrupt, and
+// an MRET, all within the depth.
 
 `default_nettype none
 
@@ -97,6 +118,8 @@ module core_pipeline_formal
   input word_t      imem_rdata_i,
   input word_t      dmem_rdata_i,
   input word_t      trap_vector_i,
+  input word_t      mret_target_i,
+  input logic       irq_i,
   input reg_addr_t  f_reg,
   input word_t      f_addr,
   input word_t      f_word,
@@ -120,6 +143,8 @@ module core_pipeline_formal
   word_t       dmem_addr;
   word_t       dmem_wdata;
   logic        trap;
+  logic        trap_intr;
+  logic        mret;
   exc_cause_e  trap_cause;
   word_t       trap_pc;
   word_t       trap_tval;
@@ -175,6 +200,10 @@ module core_pipeline_formal
     .dmem_wdata_o     (dmem_wdata),
     .dmem_rdata_i     (dmem_rdata_i),
     .trap_o           (trap),
+    .trap_intr_o      (trap_intr),
+    .mret_o           (mret),
+    .mret_target_i    (mret_target_i),
+    .irq_i            (irq_i),
     .trap_cause_o     (trap_cause),
     .trap_pc_o        (trap_pc),
     .trap_tval_o      (trap_tval),
@@ -273,6 +302,7 @@ module core_pipeline_formal
   always_comb begin
     assume (f_reg != '0);                                                // A3
     assume (trap_vector_i[1:0] == 2'b00);                                // A4
+    assume (mret_target_i[1:0] == 2'b00);
   end
 
   // ---- Retirement history ---------------------------------------------------------------
@@ -288,6 +318,10 @@ module core_pipeline_formal
   exc_cause_e  f_cause_q;
   word_t       f_tval_q;
   logic        f_last_trap;    // the last retirement trapped
+  logic        f_exc;          // an exception is taken (trap_o, not an interrupt)
+  logic        f_intr_pending; // an interrupt was taken since the last retirement
+  word_t       f_intr_vec;     // ... and its trap vector
+  logic [3:0]  f_since_intr;   // cycles since it was taken
   logic        f_dmem_q;       // a data-memory request in the previous cycle
   logic        f_dmem_we_q;
   logic [3:0]  f_dmem_be_q;
@@ -298,6 +332,7 @@ module core_pipeline_formal
   logic        f_rd2;
   word_t       f_read_val;
 
+  assign f_exc      = trap && !trap_intr;
   assign f_rd1      = rvfi_valid && rvfi_rs1_addr == f_reg;
   assign f_rd2      = rvfi_valid && rvfi_rs2_addr == f_reg;
   assign f_read_val = f_rd1 ? rvfi_rs1_rdata : rvfi_rs2_rdata;
@@ -311,8 +346,18 @@ module core_pipeline_formal
       f_trap_q  <= 1'b0;
       f_dmem_q  <= 1'b0;
       f_last_trap <= 1'b0;
+      f_intr_pending <= 1'b0;
     end else begin
-      f_trap_q       <= trap;
+      f_trap_q       <= f_exc;
+      if (trap_intr) begin
+        f_intr_pending <= 1'b1;
+        f_intr_vec     <= trap_vector_i;
+        f_since_intr   <= 4'd1;
+      end else if (rvfi_valid) begin
+        f_intr_pending <= 1'b0;
+      end else if (f_since_intr != 4'hF) begin
+        f_since_intr   <= f_since_intr + 4'd1;
+      end
       f_trap_pc_q    <= trap_pc;
       f_cause_q      <= trap_cause;
       f_tval_q       <= trap_tval;
@@ -346,8 +391,13 @@ module core_pipeline_formal
   always @(posedge clk_i) begin
     if (f_past_valid && !rst_i) begin
       if (rvfi_valid) begin
-        // P1
-        if (f_retired) assert (rvfi_pc_rdata == f_next_pc);
+        // P1 (P11 after an interrupt)
+        if (f_intr_pending) begin
+          assert (rvfi_pc_rdata == f_intr_vec);
+          assert (f_since_intr >= 4'd5);
+        end else if (f_retired) begin
+          assert (rvfi_pc_rdata == f_next_pc);
+        end
         // P2
         if (f_known && f_rd1) assert (rvfi_rs1_rdata == f_val);
         if (f_known && f_rd2) assert (rvfi_rs2_rdata == f_val);
@@ -369,8 +419,8 @@ module core_pipeline_formal
           if (f_dmem_we_q) assert (rvfi_mem_wdata == f_dmem_wdata_q);
           if (!f_dmem_we_q) assert (rvfi_mem_rdata == dmem_rdata_i);
         end
-        // P5
-        assert (rvfi_intr == f_last_trap);
+        // P5, P11
+        assert (rvfi_intr == (f_last_trap || f_intr_pending));
       end
       // P5
       assert ((rvfi_valid && rvfi_trap) == f_trap_q);
@@ -387,8 +437,10 @@ module core_pipeline_formal
       end
       // P6: a request is always followed by its (non-trapping) retirement
       if (f_dmem_q) assert (rvfi_valid && !rvfi_trap);
-      // P7
-      if (f_retired) begin
+      // P7 (P11 after an interrupt)
+      if (f_intr_pending) begin
+        assert (f_since_intr <= 4'(5 + XU_MAX));
+      end else if (f_retired) begin
         assert (f_gap <= 4'(4 + XU_MAX));
       end else begin
         assert (f_gap <= 4'(6 + XU_MAX));
@@ -496,6 +548,17 @@ module core_pipeline_formal
         f_rec_a[f_n_pop[0]] <= xu_req_a;
         f_rec_b[f_n_pop[0]] <= xu_req_b;
       end
+      // An interrupt squashes every instruction not yet committed: what is
+      // left after this cycle's retirement will never retire.
+      if (trap_intr) f_n <= 2'd0;
+    end
+  end
+
+  // An interrupt never coincides with a request or a response: the victim's
+  // flush kills the operation, and C7 holds req_valid and rsp_ready low.
+  always @(posedge clk_i) begin
+    if (f_past_valid && !rst_i && trap_intr) begin
+      assert (!f_req_fire && !f_rsp_fire);
     end
   end
 
@@ -585,6 +648,40 @@ module core_pipeline_formal
     end
   end
 
+  // ---- P11: interrupts and MRET -----------------------------------------------------------
+
+  logic       f_mret_q;
+  word_t      f_mret_target_q;
+  logic [1:0] f_irq_run;       // consecutive cycles with irq_i and no interrupt taken
+
+  always_comb begin
+    if (f_intr_pending) assume (!irq_i);                                 // A7
+  end
+
+  always @(posedge clk_i) begin
+    f_mret_q        <= mret;
+    f_mret_target_q <= mret_target_i;
+    if (rst_i || !irq_i || trap_intr) begin
+      f_irq_run <= 2'd0;
+    end else if (f_irq_run != 2'd3) begin
+      f_irq_run <= f_irq_run + 2'd1;
+    end
+  end
+
+  always @(posedge clk_i) begin
+    if (f_past_valid && !rst_i && !$past(rst_i)) begin
+      if (trap_intr) begin
+        assert (irq_i && trap);
+        assert (trap_pc == (rvfi_valid ? rvfi_pc_wdata : f_next_pc) || !(rvfi_valid || f_retired));
+      end
+      if (irq_i) assert (!commit);
+      if (f_retired && !f_intr_pending) assert (f_irq_run <= 2'd2);
+      if (f_intr_pending && f_since_intr < 4'd5) assert (!rvfi_valid);
+      assert (f_mret_q == (rvfi_valid && !rvfi_trap && rvfi_insn == INSN_MRET));
+      if (f_mret_q) assert (rvfi_pc_wdata == f_mret_target_q);
+    end
+  end
+
   // ---- Cover ----------------------------------------------------------------------------
 
   logic f_prev_m;
@@ -614,6 +711,8 @@ module core_pipeline_formal
   always @(posedge clk_i) begin
     if (f_past_valid && !rst_i) begin
       cover (xu_kill);                                                   // killed at issue
+      cover (trap_intr && f_xu_outstanding);                             // interrupt kills an op in flight
+      cover (trap_intr && rvfi_valid);                                   // older instruction retires as it is taken
       cover (f_xu_outstanding && f_xu_age == 8'(L_MAX) && xu_rsp_valid_i);  // latency L_MAX
     end
   end
@@ -625,6 +724,8 @@ module core_pipeline_formal
              && f_gap == 4'd2);                                           // load-use, 1 bubble
       cover (f_retired && f_gap == 4'd3);                                // after a taken transfer
       cover (rvfi_trap);
+      cover (rvfi_intr && f_intr_pending);                               // handler after an interrupt
+      cover (f_mret_q);                                                  // MRET retires
       cover (rvfi_mem_wmask != 4'b0000);
       cover (f_rd1 && f_since_write == 2'd0 && rvfi_rd_addr != f_reg);   // distance 1
       cover (f_rd2 && f_since_write == 2'd1);                            // distance 2

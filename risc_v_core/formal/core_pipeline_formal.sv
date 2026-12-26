@@ -1,4 +1,4 @@
-// Formal harness for core_pipeline (tasks P2.2, P2.3). Run with `make formal`.
+// Formal harness for core_pipeline (tasks P2.2-P2.4). Run with `make formal`.
 //
 // The pipeline is checked on its own, through its RVFI port (built with
 // RISCV_FORMAL), by bounded model checking from reset. The instruction stream,
@@ -20,8 +20,14 @@
 //   A3  f_reg, f_addr and f_word are constants (free inputs held constant;
 //       not anyconst, tool issue TI1). f_reg != x0.
 //   A4  trap_vector_i is 4-byte aligned (mtvec base).
-//   A5  The xu port's unit rules X1, X3, X4, X6, X8, X9, X10, with latency
-//       1..L_MAX and at most READY_MAX cycles of request back-pressure.
+//   A5  The xu port's unit rules X1, X3, X4, X6, X9, X10, with latency
+//       1..L_MAX and at most READY_MAX cycles of request back-pressure. The
+//       response flags are free (a unit with exception flags, e.g. Xtrig).
+//   A6  CSR port: csr_rdata_i and frm_i are free (any CSR file). Modelling
+//       the CSR file instead (a symbolic CSR holding its last committed
+//       write, fed back into csr_rdata_i) made the BMC about 10 times slower
+//       at depth 12 and impractical at 16; P10 checks the ordering it would
+//       show through timing instead.
 //
 // Properties:
 //   P1  pc_fwd: each retirement's pc_rdata equals the previous retirement's
@@ -57,6 +63,22 @@
 //       instruction made exactly one request, whose operands are its
 //       rvfi_rs1/rs2_rdata and whose response is its rvfi_rd_wdata (when rd
 //       is not x0); a retired instruction that is not M made none.
+//   P10 CSR plumbing (P2.4): commit_o is high exactly in the cycle before a
+//       retirement without a trap. csr_we_o is high exactly before the
+//       retirement of a CSR instruction that writes (CSRRW[I], or CSRRS[I]/
+//       CSRRC[I] with a non-zero rs1/uimm field), with csr_waddr_o its CSR
+//       and csr_wdata_o the operand written, set into or cleared from the old
+//       value (rvfi_rd_wdata). fflags_o is the flags of the committing
+//       instruction's xu response, 0 for any other.
+//       Ordering (serialisation, every CSR change at commit): a CSR
+//       instruction reads in the cycle two before it retires (its EX cycle):
+//       csr_addr_o is its CSR then, its rd value is the csr_rdata_i of that
+//       cycle, and no instruction commits in that cycle, so every older
+//       instruction has committed before the read. The retirement after a
+//       CSR write is at least 3 cycles later: the next instruction leaves ID
+//       only after the write has committed, so it decodes with the new frm.
+//       With a CSR file that updates at commit (csr_unit), a read therefore
+//       sees exactly the writes of older instructions.
 //   C1-C9  the core rules of the xu port (xu_port_props, ROLE_CORE).
 //
 // Cover: a load-use stall right after the load (2 bubbles) and one
@@ -80,7 +102,10 @@ module core_pipeline_formal
   input word_t      f_word,
   input logic       xu_req_ready_i,
   input logic       xu_rsp_valid_i,
-  input word_t      xu_rsp_data_i
+  input word_t      xu_rsp_data_i,
+  input logic [4:0] xu_rsp_flags_i,
+  input word_t      csr_rdata_i,
+  input rm_t        frm_i
 );
 
   localparam int unsigned L_MAX     = 3;
@@ -130,6 +155,13 @@ module core_pipeline_formal
   logic        xu_rsp_ready;
   logic        xu_kill;
 
+  csr_addr_t   csr_addr;
+  logic        commit;
+  logic        csr_we;
+  csr_addr_t   csr_waddr;
+  word_t       csr_wdata;
+  logic [4:0]  fflags;
+
   core_pipeline u_dut (
     .clk_i            (clk_i),
     .rst_i            (rst_i),
@@ -147,6 +179,14 @@ module core_pipeline_formal
     .trap_pc_o        (trap_pc),
     .trap_tval_o      (trap_tval),
     .trap_vector_i    (trap_vector_i),
+    .csr_addr_o       (csr_addr),
+    .csr_rdata_i      (csr_rdata_i),
+    .commit_o         (commit),
+    .csr_we_o         (csr_we),
+    .csr_waddr_o      (csr_waddr),
+    .csr_wdata_o      (csr_wdata),
+    .fflags_o         (fflags),
+    .frm_i            (frm_i),
     .xu_unit_o        (xu_unit),
     .xu_req_valid_o   (xu_req_valid),
     .xu_req_ready_i   (xu_req_ready_i),
@@ -157,6 +197,7 @@ module core_pipeline_formal
     .xu_rsp_valid_i   (xu_rsp_valid_i),
     .xu_rsp_ready_o   (xu_rsp_ready),
     .xu_rsp_data_i    (xu_rsp_data_i),
+    .xu_rsp_flags_i   (xu_rsp_flags_i),
     .xu_kill_o        (xu_kill),
     .rvfi_valid_o     (rvfi_valid),
     .rvfi_order_o     (rvfi_order),
@@ -192,7 +233,7 @@ module core_pipeline_formal
     .L_MAX     (L_MAX),
     .CHECK_X7  (1'b0),
     .READY_MAX (READY_MAX),
-    .INT_UNIT  (1'b1)
+    .INT_UNIT  (1'b0)
   ) u_xu_props (
     .clk_i         (clk_i),
     .rst_i         (rst_i),
@@ -205,7 +246,7 @@ module core_pipeline_formal
     .rsp_valid     (xu_rsp_valid_i),
     .rsp_ready     (xu_rsp_ready),
     .rsp_data      (xu_rsp_data_i),
-    .rsp_flags     (5'b00000),
+    .rsp_flags     (xu_rsp_flags_i),
     .kill          (xu_kill),
     .f_outstanding (f_xu_outstanding),
     .f_age         (f_xu_age)
@@ -385,6 +426,7 @@ module core_pipeline_formal
   word_t      f_rec_a   [2];
   word_t      f_rec_b   [2];
   word_t      f_rec_d   [2];
+  logic [4:0] f_rec_f   [2];
 
   assign f_is_m     = rvfi_insn[6:0] == OPC_OP && rvfi_insn[31:25] == F7_MULDIV;
   assign f_m_retire = rvfi_valid && f_is_m && !rvfi_trap;
@@ -398,6 +440,7 @@ module core_pipeline_formal
   word_t      f_a_pop   [2];
   word_t      f_b_pop   [2];
   word_t      f_d_pop   [2];
+  logic [4:0] f_f_pop   [2];
 
   always_comb begin
     f_n_pop      = f_n;
@@ -409,12 +452,15 @@ module core_pipeline_formal
     f_b_pop[1]   = f_rec_b[1];
     f_d_pop[0]   = f_rec_d[0];
     f_d_pop[1]   = f_rec_d[1];
+    f_f_pop[0]   = f_rec_f[0];
+    f_f_pop[1]   = f_rec_f[1];
     if (f_m_retire && f_n != 2'd0) begin
       f_n_pop      = f_n - 2'd1;
       f_has_pop[0] = f_has_rsp[1];
       f_a_pop[0]   = f_rec_a[1];
       f_b_pop[0]   = f_rec_b[1];
       f_d_pop[0]   = f_rec_d[1];
+      f_f_pop[0]   = f_rec_f[1];
       f_has_pop[1] = 1'b0;
     end
   end
@@ -436,10 +482,13 @@ module core_pipeline_formal
       f_rec_b[1]   <= f_b_pop[1];
       f_rec_d[0]   <= f_d_pop[0];
       f_rec_d[1]   <= f_d_pop[1];
+      f_rec_f[0]   <= f_f_pop[0];
+      f_rec_f[1]   <= f_f_pop[1];
       // The response belongs to the newest record (one operation in flight).
       if (f_rsp_fire && f_n_pop != 2'd0) begin
         f_has_rsp[f_newest] <= 1'b1;
         f_rec_d[f_newest]   <= xu_rsp_data_i;
+        f_rec_f[f_newest]   <= xu_rsp_flags_i;
       end
       if (f_req_fire && f_n_pop != 2'd2) begin
         f_n                 <= f_n_pop + 2'd1;
@@ -463,6 +512,76 @@ module core_pipeline_formal
       // A record with its response is the next xu retirement: nothing else
       // retires before it except instructions already past EX.
       if (rvfi_valid && !f_m_retire) assert (!(f_n == 2'd2 && f_has_rsp[1]));
+    end
+  end
+
+  // ---- P10: CSR plumbing -------------------------------------------------------------------
+
+  logic       f_commit_q;      // commit port in the previous cycle
+  logic       f_csr_we_q;
+  csr_addr_t  f_csr_waddr_q;
+  word_t      f_csr_wdata_q;
+  logic [4:0] f_fflags_q;
+  csr_addr_t  f_csr_addr_q [2];   // csr_addr_o one and two cycles ago
+  word_t      f_csr_rdata_q [2];  // csr_rdata_i ...
+  logic       f_commit_qq;        // commit_o two cycles ago
+  logic       f_prev_csr_we;      // the last retirement was a CSR write
+
+  logic       f_is_csr;        // the retiring instruction is a CSR instruction
+  logic       f_csr_writes;    // ... that writes its CSR
+  logic [2:0] f_funct3;
+  word_t      f_uimm;
+  word_t      f_old;           // its CSR's old value (rvfi_rd_wdata, when rd != x0)
+
+  assign f_funct3     = rvfi_insn[14:12];
+  assign f_is_csr     = rvfi_insn[6:0] == OPC_SYSTEM && f_funct3[1:0] != 2'b00;
+  assign f_csr_writes = f_funct3[1:0] == 2'b01 || rvfi_insn[19:15] != 5'd0;
+  assign f_uimm       = {27'd0, rvfi_insn[19:15]};
+  assign f_old        = rvfi_rd_wdata;
+
+  always @(posedge clk_i) begin
+    f_commit_q    <= commit;
+    f_csr_we_q    <= csr_we;
+    f_csr_waddr_q <= csr_waddr;
+    f_csr_wdata_q <= csr_wdata;
+    f_fflags_q    <= fflags;
+    f_commit_qq      <= f_commit_q;
+    f_csr_addr_q[0]  <= csr_addr;
+    f_csr_addr_q[1]  <= f_csr_addr_q[0];
+    f_csr_rdata_q[0] <= csr_rdata_i;
+    f_csr_rdata_q[1] <= f_csr_rdata_q[0];
+    if (rst_i) begin
+      f_prev_csr_we <= 1'b0;
+    end else if (rvfi_valid) begin
+      f_prev_csr_we <= f_csr_we_q;
+    end
+  end
+
+  always @(posedge clk_i) begin
+    if (f_past_valid && !rst_i && !$past(rst_i)) begin
+      assert (f_commit_q == (rvfi_valid && !rvfi_trap));
+      assert (f_csr_we_q == (rvfi_valid && !rvfi_trap && f_is_csr && f_csr_writes));
+      if (f_csr_we_q) begin
+        assert (f_csr_waddr_q == rvfi_insn[31:20]);
+        unique case (f_funct3)
+          3'b001: assert (f_csr_wdata_q == rvfi_rs1_rdata);
+          3'b101: assert (f_csr_wdata_q == f_uimm);
+          3'b010: if (rvfi_rd_addr != '0) assert (f_csr_wdata_q == (f_old | rvfi_rs1_rdata));
+          3'b110: if (rvfi_rd_addr != '0) assert (f_csr_wdata_q == (f_old | f_uimm));
+          3'b011: if (rvfi_rd_addr != '0) assert (f_csr_wdata_q == (f_old & ~rvfi_rs1_rdata));
+          3'b111: if (rvfi_rd_addr != '0) assert (f_csr_wdata_q == (f_old & ~f_uimm));
+          default: assert (1'b0);
+        endcase
+      end
+      if (rvfi_valid && !rvfi_trap && f_is_csr && $past(f_past_valid, 2)
+          && !$past(rst_i, 2)) begin
+        assert (f_csr_addr_q[1] == rvfi_insn[31:20]);
+        assert (!f_commit_qq);
+        if (rvfi_rd_addr != '0) assert (rvfi_rd_wdata == f_csr_rdata_q[1]);
+      end
+      if (rvfi_valid && f_prev_csr_we) assert (f_gap >= 4'd3);
+      if (f_commit_q && !f_m_retire) assert (f_fflags_q == 5'b00000);
+      if (f_m_retire) assert (f_fflags_q == f_rec_f[0]);
     end
   end
 
@@ -511,6 +630,8 @@ module core_pipeline_formal
       cover (f_rd2 && f_since_write == 2'd1);                            // distance 2
       cover (f_is_m && rvfi_rd_addr == f_reg && f_gap >= 4'd4);          // M after back-pressure
       cover (f_rd1 && f_since_write == 2'd0 && f_prev_m);                // M result, distance 1
+      cover (f_is_csr && !rvfi_trap && f_prev_csr_we && f_gap == 4'd3
+             && rvfi_rd_addr != '0);                                     // read right after a write
     end
   end
 `endif

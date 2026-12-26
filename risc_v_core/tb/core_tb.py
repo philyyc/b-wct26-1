@@ -1,4 +1,4 @@
-"""Lock-step harness for the core's pipeline tests (tasks P2.2, P2.3).
+"""Lock-step harness for the core's pipeline tests (tasks P2.2-P2.4).
 
 Used by test_core_pipeline.py (core_pipeline with a Python xu stub) and by
 test_core_top.py (core_top, with the real multiplier and divider):
@@ -12,6 +12,14 @@ test_core_top.py (core_top, with the real multiplier and divider):
     lock-step against rv32_iss.Rv32Iss: all RVFI fields, so register values
     after forwarding (rs1/rs2_rdata), results, next PC, memory accesses and
     traps. Every trap_o pulse is checked against the ISS (cause, PC, mtval).
+  - CSRs (P2.4): with core_top the ISS models the machine-mode CSRs
+    (rv32_iss.MachineCsrs), so every CSR read is checked against the spec,
+    counters included (mcycle exactly, from the cycle of EX). With
+    core_pipeline, a CsrResponder answers the CSR port (read in EX, write at
+    commit) with plain 32-bit registers, and the ISS uses the same model. The
+    stub then returns random exception flags, and every commit is checked to
+    report exactly its instruction's flags for fflags accrual (0 for any
+    instruction not on the xu port).
   - The xu port is checked every cycle by xu_port.XuProtocolChecker (rules
     C1-C9 of the core, X1-X10 of the unit). With core_pipeline, an XuStub
     answers it with random request back-pressure and latency; with core_top,
@@ -20,7 +28,9 @@ test_core_top.py (core_top, with the real multiplier and divider):
     must be 1; 3 for a reader right after a load and 2 for a reader one
     instruction later (load data reaches readers through the register file,
     AD10); 3 after a taken branch or jump (2 bubbles); 4 after a trap (3
-    bubbles); plus, for an instruction on the xu port, the cycles the unit
+    bubbles); for a CSR instruction at least 2 (it waits for EX to empty), and
+    3 after a CSR write (the next instruction waits for its commit); plus,
+    for an instruction on the xu port, the cycles the unit
     kept it waiting: W + L, the cycles of request back-pressure and the
     latency (for core_top, L = 3 for a multiply and 35 for a divide, W = 0).
     An unnecessary stall or a missing one fails the test.
@@ -42,8 +52,8 @@ from cocotb.clock import Clock
 from cocotb.triggers import ReadOnly, RisingEdge, Timer
 
 import rv32_ref as ref
-from rv32_iss import (EBREAK, ECALL, FENCE, HALT_WORD, MRET, WFI, Asm, Memory, Retire, Rv32Iss,
-                      reads_for_stall)
+from rv32_iss import (CSR, EBREAK, ECALL, FENCE, HALT_WORD, MRET, WFI, Asm, MachineCsrs,
+                      Memory, PlainCsrs, Retire, Rv32Iss, reads_for_stall)
 from xu_port import XuProtocolChecker, XuSignals, XuStub
 
 CLK_PERIOD_NS = 10
@@ -65,6 +75,42 @@ def xu_compute(unit: int, op: int, a: int, b: int, rm: int) -> tuple[int, int]:
     if unit not in names or op >= 4 or rm != 0:
         raise AssertionError(f"xu request to unit {unit} with op {op}, rm {rm}")
     return ref.muldiv(names[unit][op], a, b), 0
+
+
+# ---- CSR port responder (core_pipeline) ----------------------------------------------------
+
+
+class CsrResponder:
+    """Answers core_pipeline's CSR port with plain registers (rv32_iss.PlainCsrs).
+
+    The read data follows csr_addr_o (a register output) combinationally; a
+    write on the commit port takes effect at the clock edge.
+    """
+
+    def __init__(self, dut) -> None:
+        self.dut = dut
+        self.csrs = PlainCsrs()
+        self.pending: tuple[int, int] | None = None
+        self.commit_flags: list[int] = []      # fflags_o of each commit, in order
+
+    def reset(self) -> None:
+        self.dut.csr_rdata_i.value = 0
+        self.dut.frm_i.value = 0
+
+    def sample(self) -> None:
+        dut = self.dut
+        self.pending = None
+        if int(dut.csr_we_o.value):
+            self.pending = (int(dut.csr_waddr_o.value), int(dut.csr_wdata_o.value))
+        if int(dut.commit_o.value):
+            self.commit_flags.append(int(dut.fflags_o.value))
+        else:
+            assert int(dut.fflags_o.value) == 0, "fflags_o without a commit"
+
+    def drive(self) -> None:
+        if self.pending is not None:
+            self.csrs.write(*self.pending, None)
+        self.dut.csr_rdata_i.value = self.csrs.read(int(self.dut.csr_addr_o.value), None)
 
 
 # ---- Harness ------------------------------------------------------------------------------
@@ -93,7 +139,9 @@ class Harness:
         if handler is not None:
             self.mem.load_program(TRAP_HANDLER, handler)
         self.trap_mode = trap_mode
-        self.iss = Rv32Iss(self.mem.copy(), RESET_PC, self.vector)
+        self.csr_port = CsrResponder(dut) if xu == "stub" else None
+        self.iss = Rv32Iss(self.mem.copy(), RESET_PC, self.vector,
+                           PlainCsrs() if xu == "stub" else MachineCsrs())
         self.retired: list[Retire] = []
         self.cycle = 0
         self.last_retire_cycle: int | None = None
@@ -105,13 +153,18 @@ class Harness:
         if xu == "stub":
             self.xu_sig = XuSignals.core(dut)
             kw = {"l_max": 6, "p_busy": 0.3, "max_req_wait": 3, **(stub_kw or {})}
-            self.stub = XuStub(self.xu_sig, random.Random(data_seed ^ 0x5EED), xu_compute, **kw)
+            frng = random.Random(data_seed ^ 0xF1A6)
+
+            def compute(unit, op, a_, b_, rm):     # the M result, with random flags
+                return xu_compute(unit, op, a_, b_, rm)[0], frng.getrandbits(5)
+
+            self.stub = XuStub(self.xu_sig, random.Random(data_seed ^ 0x5EED), compute, **kw)
             l_max = kw["l_max"]
         else:
             self.xu_sig = XuSignals.core(dut.u_core_pipeline, rst=dut.rst_i)
             self.stub = None
             l_max = XU_L_MAX
-        self.xu_check = XuProtocolChecker(l_max=l_max, int_unit=True, check_c9=True,
+        self.xu_check = XuProtocolChecker(l_max=l_max, int_unit=xu != "stub", check_c9=True,
                                           op_ok=lambda op: 0 <= op < 4, name="xu port")
 
     def vector(self, trap_pc: int) -> int:
@@ -126,6 +179,8 @@ class Harness:
         dut.trap_vector_i.value = 0
         if self.stub is not None:
             self.stub.reset()
+        if self.csr_port is not None:
+            self.csr_port.reset()
         for _ in range(3):
             await RisingEdge(dut.clk_i)
         await Timer(1, unit="ns")
@@ -148,6 +203,8 @@ class Harness:
                 self.xu_requests.append((xs.unit, xs.req_op, xs.req_a, xs.req_b))
             if self.stub is not None:
                 self.stub.sample(xs)
+            if self.csr_port is not None:
+                self.csr_port.sample()
             # The instruction in WB retires before the one raising trap_o in MEM.
             done = self.check_retirement()
             trap = self.sample_trap()
@@ -176,7 +233,15 @@ class Harness:
             dut.trap_vector_i.value = self.vector(int(dut.trap_pc_o.value))
             if self.stub is not None:
                 self.stub.drive()
+            if self.csr_port is not None:
+                self.csr_port.drive()
         assert not self.xu_requests, f"xu requests with no retirement: {self.xu_requests}"
+        # Kinds without the "+csr" suffix: every gap of that kind.
+        for kind, n in list(self.stats.items()):
+            if kind.endswith("+csr"):
+                self.stats[kind[:-4] + "_all"] += n
+        for kind in ("seq", "taken", "trap", "load_use_1", "load_use_2", "after_csr_write"):
+            self.stats[kind + "_all"] += self.stats[kind]
         self.check_memory()
         return self.retired
 
@@ -190,7 +255,9 @@ class Harness:
         dut = self.dut
         if not int(dut.rvfi_valid_o.value):
             return False
-        exp = self.iss.step()
+        # The retiring instruction was in EX two cycles ago (a CSR instruction
+        # is never held in EX).
+        exp = self.iss.step(ex_cycle=self.cycle - 2)
         got = {f: int(getattr(dut, f"rvfi_{f}_o").value) for f in Retire.RVFI_FIELDS}
         where = f"retirement {len(self.retired)} (pc {exp.pc_rdata:#010x}, {exp.name})"
         diffs = [f"{f}: got {got[f]:#x}, expected {getattr(exp, f):#x}"
@@ -207,18 +274,23 @@ class Harness:
                 f"{(exp.cause, exp.pc_rdata, exp.tval)}")
         assert not self.pending_traps, f"{where}: trap_o raised for an instruction that did not trap"
 
-        extra = self.check_xu(exp, where)
+        extra, flags = self.check_xu(exp, where)
+        if self.csr_port is not None and not exp.trap:
+            assert self.csr_port.commit_flags, f"{where}: retired without a commit"
+            got_flags = self.csr_port.commit_flags.pop(0)
+            assert got_flags == flags, f"{where}: committed fflags {got_flags:#x}, expected {flags:#x}"
         self.check_timing(exp, where, extra)
         self.retired.append(exp)
         return exp.insn == HALT_WORD
 
-    def check_xu(self, exp: Retire, where: str) -> int:
-        """Match an xu instruction with its request; return the cycles it waited in EX."""
+    def check_xu(self, exp: Retire, where: str) -> tuple[int, int]:
+        """Match an xu instruction with its request; return the cycles it waited in
+        EX and the exception flags of its response."""
         # Requests are matched in order; one made for an instruction that does
         # not retire (squashed) mismatches the next xu retirement or is left
         # over at the end of the run.
         if exp.xu is None:
-            return 0
+            return 0, 0
         assert self.xu_requests, f"{where}: retired without an xu request"
         unit, op, a, b = self.xu_requests.pop(0)
         rs1 = self.iss_operand(exp, 1)
@@ -231,8 +303,8 @@ class Harness:
             done = self.stub.done.pop(0)
             assert done.rsp_wait == 0, f"{where}: the core held rsp_ready low"
             self.stats["xu_req_wait"] += done.req_wait
-            return done.req_wait + done.latency
-        return UNIT_LATENCY[unit]
+            return done.req_wait + done.latency, done.flags
+        return UNIT_LATENCY[unit], 0
 
     @staticmethod
     def iss_operand(exp: Retire, n: int) -> int:
@@ -270,6 +342,10 @@ class Harness:
                 allowed, kind = {2}, "load_use_2"
             else:
                 allowed, kind = {1}, "seq"
+            if prev.csr_wr and not prev.trap:
+                allowed, kind = {3}, "after_csr_write"
+            if exp.is_csr:
+                allowed, kind = {max(g, 2) for g in allowed}, kind + "+csr"
             self.stats[kind] += 1
             if extra:
                 self.stats["xu_wait"] += 1
@@ -391,24 +467,88 @@ def xu_hazard_program(rng: random.Random) -> Asm:
     return a
 
 
+def csr_hazard_program(rng: random.Random, csrs=("mscratch", "mtval")) -> Asm:
+    """CSR instructions against every hazard the pipeline handles.
+
+    Each CSR instruction serialises (it waits for EX to empty) and a CSR write
+    holds the next instruction until it has committed; the harness checks the
+    exact gaps. The values go through forwarding both ways: a CSR write
+    operand from MEM, WB, a load and an M result; a CSR result to ALU, M,
+    store and CSR consumers.
+    """
+    a = Asm()
+    init_regs(a, rng, range(1, 31))
+    a.li(DATA_REG, DATA_BASE)
+    for name in CSR_INIT:
+        a.csr("csrrw", 0, name, rng.randint(1, 29))
+    for csr in csrs:
+        a.addi(5, 1, 7)
+        a.csr("csrrw", 6, csr, 5)          # right after an ALU instruction; rs1 from MEM
+        a.csr("csrrs", 7, csr, 0)          # read right after the write
+        a.r("add", 8, 7, 6)                # CSR results at distance 1 and 2
+        a.load("lw", 9, DATA_REG, 0)
+        a.csr("csrrw", 10, csr, 9)         # load-use into a CSR write
+        a.csr("csrrc", 11, csr, 1)
+        a.csr("csrrs", 12, csr, 2)
+        a.csr("csrrwi", 13, csr, 21)
+        a.csr("csrrsi", 0, csr, 5)
+        a.csr("csrrci", 14, csr, 0)        # uimm = 0: reads only
+        a.r("mul", 15, 14, 13)             # CSR results into an M instruction
+        a.csr("csrrw", 16, csr, 15)        # the M result into a CSR write
+        a.store("sw", 16, DATA_REG, 4)     # a CSR result as store data
+        a.branch("beq", 16, 16, a.pc + 8)  # taken: the CSR write behind it is squashed
+        a.csr("csrrw", 0, csr, 1)
+        a.csr("csrrs", 17, csr, 0)
+        a.word(0xF145_1573)                # csrrw a0, mhartid, a0: illegal (read-only)
+        a.csr("csrrs", 18, "mhartid", 0)   # reading a read-only CSR is legal
+        a.csr("csrrw", 19, csr, 18)
+        a.csr("csrrw", 20, csr, 19)        # back-to-back writes
+        a.csr("csrrw", 21, csr, 20)
+    a.halt()
+    return a
+
+
 # ---- Random programs -----------------------------------------------------------------------
 
 POOL = [1, 2, 3, 4, 5, 6, 7, 8]
 R_OPS = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
 I_OPS = ["addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai"]
-# Words that trap: ECALL, EBREAK, not-yet-supported MRET, CSR and Xtrig, and illegal words.
-TRAP_WORDS = [ECALL, EBREAK, MRET, 0x3420_2573, 0x0000_850B, 0x0000_0000, 0xFFFF_FFFF]
+# Words that trap: ECALL, EBREAK, not-yet-supported MRET and Xtrig, a write to a
+# read-only CSR (csrrw a0, mhartid, a0), an access to a CSR that does not exist
+# (csrr a0, 0x7C0), and illegal words.
+TRAP_WORDS = [ECALL, EBREAK, MRET, 0xF145_1573, 0x7C00_2573, 0x0000_850B, 0x0000_0000,
+              0xFFFF_FFFF]
+
+# CSRs the random programs access: the writable ones (initialised first, as
+# the core does not reset them), counters, read-only ones (a write traps), a
+# read-zero counter, and a CSR that does not exist (traps).
+CSR_INIT = ["mscratch", "mepc", "mcause", "mtval", "mtvec"]
+CSR_POOL = (["mscratch", "mepc", "mcause", "mtval", "mtvec", "fflags", "frm", "fcsr",
+             "mstatus", "mie", "mip", "misa", "mstatush", "mcountinhibit",
+             "mcycle", "mcycleh", "minstret", "minstreth", "cycle", "instret", "cycleh",
+             "instreth", "mhartid", "mvendorid"] + [0xB05, 0x7C0])
+CSR_OPS = ["csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"]
+
+
+def random_csr(a: Asm, rng: random.Random, reg) -> None:
+    """One random CSR instruction (rs1/uimm = 0 sometimes, so some only read)."""
+    name = rng.choice(CSR_OPS)
+    src = 0 if rng.random() < 0.25 else (rng.randint(1, 31) if name.endswith("i") else reg())
+    a.csr(name, reg(), rng.choice(CSR_POOL), src)
 
 
 def random_program(rng: random.Random, length: int, *, p_mul: float = 0.0,
-                   p_div: float = 0.0) -> list[int]:
+                   p_div: float = 0.0, p_csr: float = 0.0) -> list[int]:
     """A random program that ends: every branch and jump goes forward.
 
-    p_mul and p_div are the probabilities of a multiply and of a divide
-    (instead of the RV32I mix) at each instruction.
+    p_mul, p_div and p_csr are the probabilities of a multiply, a divide and a
+    CSR instruction (instead of the RV32I mix) at each instruction.
     """
     a = Asm()
     init_regs(a, rng, range(1, 30))
+    if p_csr:
+        for name in CSR_INIT:
+            a.csr("csrrw", 0, name, rng.randint(1, 29))
     a.li(DATA_REG, DATA_BASE)
     a.li(JALR_REG, 0)
     start = len(a.words)
@@ -430,6 +570,9 @@ def random_program(rng: random.Random, length: int, *, p_mul: float = 0.0,
             continue
         if m < p_mul + p_div:
             a.r(rng.choice(ref.DIV_OPS), reg(), reg(), reg())
+            continue
+        if m < p_mul + p_div + p_csr:
+            random_csr(a, rng, reg)
             continue
         k = rng.random()
         if k < 0.22:

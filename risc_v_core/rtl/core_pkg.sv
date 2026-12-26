@@ -1,4 +1,4 @@
-// Types, encodings and constants of the RV32IM + Zicsr core (tasks P2.1-P2.3).
+// Types, encodings and constants of the RV32IM + Zicsr core (tasks P2.1-P2.4).
 //
 // Shared by the decoder, register file, ALU, branch unit and the pipeline
 // (pipeline-register payloads at the end). Where an RISC-V instruction field
@@ -240,6 +240,83 @@ package core_pkg;
     rm_t         xu_rm;        // resolved rounding mode (never DYN); 0 for integer units
   } decoded_t;
 
+  // ---- CSRs (task P2.4; privileged spec, Zicsr, Zfinx) --------------------------
+  //
+  // Machine mode only. The implemented CSRs and their fields are described in
+  // csr_unit.sv; this list is the address map, used by ID for legality (an
+  // access to any other address, or a write to a read-only one, raises
+  // illegal-instruction) and by csr_unit for reads and writes.
+
+  localparam csr_addr_t CSR_FFLAGS     = 12'h001;
+  localparam csr_addr_t CSR_FRM        = 12'h002;
+  localparam csr_addr_t CSR_FCSR       = 12'h003;
+  localparam csr_addr_t CSR_MSTATUS    = 12'h300;
+  localparam csr_addr_t CSR_MISA       = 12'h301;
+  localparam csr_addr_t CSR_MIE        = 12'h304;
+  localparam csr_addr_t CSR_MTVEC      = 12'h305;
+  localparam csr_addr_t CSR_MSTATUSH   = 12'h310;
+  localparam csr_addr_t CSR_MCOUNTINHIBIT = 12'h320;
+  localparam csr_addr_t CSR_MSCRATCH   = 12'h340;
+  localparam csr_addr_t CSR_MEPC       = 12'h341;
+  localparam csr_addr_t CSR_MCAUSE     = 12'h342;
+  localparam csr_addr_t CSR_MTVAL      = 12'h343;
+  localparam csr_addr_t CSR_MIP        = 12'h344;
+  localparam csr_addr_t CSR_MCYCLE     = 12'hB00;
+  localparam csr_addr_t CSR_MINSTRET   = 12'hB02;
+  localparam csr_addr_t CSR_MCYCLEH    = 12'hB80;
+  localparam csr_addr_t CSR_MINSTRETH  = 12'hB82;
+  localparam csr_addr_t CSR_CYCLE      = 12'hC00;
+  localparam csr_addr_t CSR_INSTRET    = 12'hC02;
+  localparam csr_addr_t CSR_CYCLEH     = 12'hC80;
+  localparam csr_addr_t CSR_INSTRETH   = 12'hC82;
+  localparam csr_addr_t CSR_MVENDORID  = 12'hF11;
+  localparam csr_addr_t CSR_MARCHID    = 12'hF12;
+  localparam csr_addr_t CSR_MIMPID     = 12'hF13;
+  localparam csr_addr_t CSR_MHARTID    = 12'hF14;
+  localparam csr_addr_t CSR_MCONFIGPTR = 12'hF15;
+
+  // The hardware performance counters 3-31, their event selectors and their
+  // user-mode shadows: required by the privileged spec, implemented as
+  // read-only zero (writes to the machine-mode ones are ignored).
+  function automatic logic csr_is_hpm(csr_addr_t a);
+    logic [4:0] n;
+    n = a[4:0];
+    if (n < 5'd3) return 1'b0;
+    return (a[11:5] == 7'h58)      // mhpmcounter3-31     B03-B1F
+        || (a[11:5] == 7'h5C)      // mhpmcounter3h-31h   B83-B9F
+        || (a[11:5] == 7'h19)      // mhpmevent3-31       323-33F
+        || (a[11:5] == 7'h60)      // hpmcounter3-31      C03-C1F
+        || (a[11:5] == 7'h64);     // hpmcounter3h-31h    C83-C9F
+  endfunction
+
+  function automatic logic csr_exists(csr_addr_t a);
+    unique case (a)
+      CSR_FFLAGS, CSR_FRM, CSR_FCSR,
+      CSR_MSTATUS, CSR_MISA, CSR_MIE, CSR_MTVEC, CSR_MSTATUSH, CSR_MCOUNTINHIBIT,
+      CSR_MSCRATCH, CSR_MEPC, CSR_MCAUSE, CSR_MTVAL, CSR_MIP,
+      CSR_MCYCLE, CSR_MINSTRET, CSR_MCYCLEH, CSR_MINSTRETH,
+      CSR_CYCLE, CSR_INSTRET, CSR_CYCLEH, CSR_INSTRETH,
+      CSR_MVENDORID, CSR_MARCHID, CSR_MIMPID, CSR_MHARTID, CSR_MCONFIGPTR: return 1'b1;
+      default: return csr_is_hpm(a);
+    endcase
+  endfunction
+
+  // A CSR instruction is legal when its CSR exists and, if it writes, the CSR
+  // is writable: address bits [11:10] = 11 mark a read-only CSR (privileged
+  // spec §2.1). CSRRS/CSRRC with rs1 = x0 and the immediate forms with
+  // uimm = 0 do not write, so they may read a read-only CSR.
+  function automatic logic csr_access_legal(csr_addr_t a, logic write);
+    return csr_exists(a) && !(write && a[11:10] == 2'b11);
+  endfunction
+
+  // mstatus fields (machine mode only: MPP is always M)
+  localparam int unsigned MSTATUS_MIE  = 3;
+  localparam int unsigned MSTATUS_MPIE = 7;
+
+  // mie / mip bits: machine timer and external interrupts
+  localparam int unsigned IRQ_MTI = 7;
+  localparam int unsigned IRQ_MEI = 11;
+
   // ---- Exceptions (privileged spec, mcause exception codes) ---------------------
 
   // The pipeline records an exception with its instruction and takes it when
@@ -312,6 +389,11 @@ package core_pkg;
     xu_unit_e   xu_unit;       // multi-cycle unit on the xu port (P2.3); XU_NONE otherwise
     xu_op_t     xu_op;
     rm_t        xu_rm;
+    logic       csr;           // CSR instruction (P2.4): rd takes the CSR's old value
+    logic       csr_write;     // it writes the CSR
+    csr_op_e    csr_op;
+    logic       csr_use_imm;   // write operand is imm (uimm), not rs1
+    csr_addr_t  csr_addr;
     exc_t       exc;
   } id_ex_t;
 
@@ -319,13 +401,17 @@ package core_pkg;
   typedef struct packed {
     word_t      pc;
     word_t      result;        // ALU result: the address for a load or store
-    word_t      store_data;    // rs2 after forwarding
+    word_t      store_data;    // store: rs2 after forwarding; CSR: its operand (rs1 or uimm)
     reg_addr_t  rd;
     logic       rd_we;
     logic       mem_read;
     logic       mem_write;
     mem_size_e  mem_size;
     logic       mem_unsigned;
+    logic       csr_we;        // CSR write, done at the commit point (P2.4)
+    csr_op_e    csr_op;        // ... of operand store_data into the old value, result
+    csr_addr_t  csr_addr;
+    logic [4:0] fflags;        // exception flags from the xu response, accrued at commit
     exc_t       exc;
   } ex_mem_t;
 

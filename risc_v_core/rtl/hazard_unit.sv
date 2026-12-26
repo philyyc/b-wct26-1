@@ -1,7 +1,7 @@
-// Stall, flush and redirect control of the 5-stage pipeline (tasks P2.2, P2.3).
+// Stall, flush and redirect control of the 5-stage pipeline (tasks P2.2-P2.4).
 // Combinational.
 //
-// Four events, in priority order (architecture spec §5.1, §5.5):
+// Five events, in priority order (architecture spec §5.1, §5.4, §5.5):
 //
 //   1. Trap at the commit point (mem_trap_i): the instruction in MEM has an
 //      exception. It goes on to WB (to retire as trapped, with no effect), the
@@ -27,6 +27,17 @@
 //      change: an instruction held in ID re-evaluates its stall every cycle,
 //      and the loads ahead of it drain to WB meanwhile.
 //
+//   5. CSR serialisation (P2.4). Every CSR state change happens at the commit
+//      point (MEM), so:
+//      - a CSR instruction in ID waits while EX holds an instruction: it then
+//        enters EX only after every older instruction has committed (the one
+//        in MEM commits as it enters), and reads the current value there;
+//      - any instruction in ID waits while a CSR write is in EX or MEM: it is
+//        decoded again after the write has committed, so it sees the new
+//        frm (DYN rounding, decoder) and, from P2.5, mstatus and mtvec.
+//      A CSR instruction right behind another instruction costs one bubble; a
+//      CSR write costs two bubbles for the instruction after it.
+//
 // A load in EX cannot redirect, so events 2 and 3 never coincide; an xu
 // instruction never redirects, so 2 and 4 never coincide either. When 1
 // coincides with 3 or 4, the flush wins: the held instructions are squashed
@@ -40,8 +51,7 @@
 //   flush_front_o  the instructions in IF and ID are squashed
 //   flush_ex_o     the instruction in EX is squashed
 //
-// Later tasks add stall and flush sources here: CSR serialisation (P2.4),
-// interrupts and MRET (P2.5).
+// Later tasks add stall and flush sources here: interrupts and MRET (P2.5).
 
 `default_nettype none
 
@@ -54,6 +64,7 @@ module hazard_unit
   input  reg_addr_t id_rs2_i,
   input  logic      id_rs1_used_i,
   input  logic      id_rs2_used_i,
+  input  logic      id_csr_i,        // a CSR instruction
 
   // Instruction in EX
   input  logic      ex_valid_i,
@@ -62,6 +73,7 @@ module hazard_unit
   input  reg_addr_t ex_rd_i,
   input  logic      ex_redirect_i,   // taken branch or jump, no exception
   input  logic      ex_xu_wait_i,    // waiting for its xu unit (xu_issue)
+  input  logic      ex_csr_we_i,     // a CSR write
 
   // Instruction in MEM
   input  logic      mem_valid_i,
@@ -69,6 +81,7 @@ module hazard_unit
   input  logic      mem_rd_we_i,
   input  reg_addr_t mem_rd_i,
   input  logic      mem_trap_i,      // valid and has an exception
+  input  logic      mem_csr_we_i,    // valid CSR write (it commits this cycle)
 
   output pc_sel_e   pc_sel_o,
   output logic      stall_front_o,
@@ -81,6 +94,7 @@ module hazard_unit
   logic load_in_ex;
   logic load_in_mem;
   logic load_use;
+  logic csr_wait;
 
   // rd_we is clear for rd = x0, so a load to x0 never stalls.
   assign ex_writes   = ex_valid_i && ex_rd_we_i;
@@ -97,6 +111,11 @@ module hazard_unit
                     ((id_rs1_used_i && waits_for_load(id_rs1_i)) ||
                      (id_rs2_used_i && waits_for_load(id_rs2_i)));
 
+  assign csr_wait = id_valid_i &&
+                    ((id_csr_i && ex_valid_i) ||
+                     (ex_valid_i && ex_csr_we_i) ||
+                     (mem_valid_i && mem_csr_we_i));
+
   always_comb begin
     if (mem_trap_i) begin
       pc_sel_o = PC_TRAP;
@@ -107,7 +126,7 @@ module hazard_unit
     end
   end
 
-  assign stall_front_o = load_use || ex_xu_wait_i;
+  assign stall_front_o = load_use || ex_xu_wait_i || csr_wait;
   assign hold_ex_o     = ex_xu_wait_i && !mem_trap_i;
   assign flush_front_o = mem_trap_i || ex_redirect_i;
   assign flush_ex_o    = mem_trap_i;

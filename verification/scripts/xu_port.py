@@ -351,6 +351,7 @@ class XuStubOp:
     data: int
     req_wait: int                 # cycles req_valid was high with req_ready low
     latency: int                  # chosen latency L (request handshake to rsp_valid)
+    flags: int = 0                # rsp_flags returned with the data
     rsp_wait: int = 0             # cycles rsp_valid was high with rsp_ready low
 
 
@@ -427,8 +428,7 @@ class XuStub:
         if s.req_fire:
             data, flags = self.compute(s.unit, s.req_op, s.req_a, s.req_b, s.req_rm)
             self.op = XuStubOp(s.unit, s.req_op, s.req_a, s.req_b, s.req_rm, data,
-                               self.req_wait, self.pick_latency())
-            self.op_flags = flags
+                               self.req_wait, self.pick_latency(), flags)
             # rsp_valid is driven after the edge, so it is seen L cycles after
             # the handshake when raised L - 1 samples later.
             self.countdown = self.op.latency - 1
@@ -448,10 +448,12 @@ class XuStub:
         if self.rsp_valid:
             h["rsp_data"].value = self.op.data
             if h.get("rsp_flags") is not None:
-                h["rsp_flags"].value = self.op_flags
+                h["rsp_flags"].value = self.op.flags
         else:
-            # Response data is don't-care while rsp_valid is low.
+            # The response is don't-care while rsp_valid is low.
             h["rsp_data"].value = self.rng.getrandbits(32)
+            if h.get("rsp_flags") is not None:
+                h["rsp_flags"].value = self.rng.getrandbits(5)
 
 
 # ---- Unit testbench loop ------------------------------------------------------------------------

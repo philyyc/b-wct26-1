@@ -1,4 +1,4 @@
-// Execute stage (tasks P2.2, P2.3). Combinational.
+// Execute stage (tasks P2.2-P2.4). Combinational.
 //
 // Selects the operands through the forwarding muxes, runs the ALU and the
 // branch unit, and builds the EX/MEM payload (architecture spec §5.1). The
@@ -9,8 +9,13 @@
 //     unit's response (xu_issue holds EX until it arrives, and ex_mem_o is
 //     taken only in the response cycle), so it forwards like an ALU result.
 //     The response enters through the ALU's ext input, which merges it
-//     ahead of the adder's output mux rather than after it (alu.sv, timing);
-//   - store_data = rs2 after forwarding (lane placement is done in MEM).
+//     ahead of the adder's output mux rather than after it (alu.sv, timing).
+//     For a CSR instruction (P2.4) the result is the CSR's old value, read
+//     from csr_unit, through the same input;
+//   - store_data = rs2 after forwarding (lane placement is done in MEM); for a
+//     CSR instruction, its operand (rs1 after forwarding, or uimm). MEM forms
+//     the new value from it and the old value (the result) at the commit
+//     point, which keeps that logic off the forwarding path into EX/MEM.
 //
 // Control transfer: a taken branch or jump without an exception asserts
 // redirect_o with target_o, and hazard_unit flushes IF and ID. A taken
@@ -36,6 +41,10 @@ module ex_stage
 
   // Response of the xu unit (valid in the cycle the instruction leaves EX)
   input  word_t     xu_rsp_data_i,
+  input  logic [4:0] xu_rsp_flags_i,
+
+  // Value of the CSR named by id_ex_i.csr_addr (csr_unit)
+  input  word_t     csr_rdata_i,
 
   output word_t     rs1_o,
   output word_t     rs2_o,
@@ -65,6 +74,13 @@ module ex_stage
   word_t op_a;
   word_t op_b;
   word_t alu_result;
+  logic  is_xu;
+  logic  ext_sel;
+  word_t ext;
+
+  assign is_xu   = id_ex_i.xu_unit != XU_NONE;
+  assign ext_sel = is_xu || id_ex_i.csr;
+  assign ext     = id_ex_i.csr ? csr_rdata_i : xu_rsp_data_i;
 
   always_comb begin
     unique case (id_ex_i.op_a_sel)
@@ -83,8 +99,8 @@ module ex_stage
     .op_i      (id_ex_i.alu_op),
     .a_i       (op_a),
     .b_i       (op_b),
-    .ext_sel_i (id_ex_i.xu_unit != XU_NONE),
-    .ext_i     (xu_rsp_data_i),
+    .ext_sel_i (ext_sel),
+    .ext_i     (ext),
     .result_o  (alu_result)
   );
 
@@ -109,6 +125,12 @@ module ex_stage
 
   assign redirect_o = valid_i && taken && !misaligned;
 
+  // ---- CSR operand -----------------------------------------------------------------
+
+  word_t csr_src;
+
+  assign csr_src = id_ex_i.csr_use_imm ? id_ex_i.imm : rs1_o;
+
   // ---- EX/MEM payload ---------------------------------------------------------------
 
   exc_t exc;
@@ -122,13 +144,17 @@ module ex_stage
     ex_mem_o              = ex_mem_t'('0);
     ex_mem_o.pc           = id_ex_i.pc;
     ex_mem_o.result       = alu_result;
-    ex_mem_o.store_data   = rs2_o;
+    ex_mem_o.store_data   = id_ex_i.csr ? csr_src : rs2_o;
     ex_mem_o.rd           = id_ex_i.rd;
     ex_mem_o.rd_we        = id_ex_i.rd_we && !misaligned;
     ex_mem_o.mem_read     = id_ex_i.mem_read;
     ex_mem_o.mem_write    = id_ex_i.mem_write;
     ex_mem_o.mem_size     = id_ex_i.mem_size;
     ex_mem_o.mem_unsigned = id_ex_i.mem_unsigned;
+    ex_mem_o.csr_we       = id_ex_i.csr_write;
+    ex_mem_o.csr_op       = id_ex_i.csr_op;
+    ex_mem_o.csr_addr     = id_ex_i.csr_addr;
+    ex_mem_o.fflags       = is_xu ? xu_rsp_flags_i : 5'b00000;
     ex_mem_o.exc          = exc;
   end
 

@@ -1,4 +1,4 @@
-// Memory stage and commit point (task P2.2). Combinational.
+// Memory stage and commit point (tasks P2.2, P2.4). Combinational.
 //
 // Load/store access: the address is the EX result. Byte enables and the store
 // data are placed on the byte lanes of the 32-bit data bus, and the request
@@ -15,7 +15,11 @@
 // squashes the younger instructions and fetch restarts at the trap vector.
 // trap_cause_o, trap_pc_o and trap_tval_o go to the trap unit (mcause, mepc,
 // mtval; P2.5). An instruction without an exception commits here: stores
-// write memory at the end of this cycle.
+// write memory at the end of this cycle, and the commit port tells csr_unit
+// (P2.4) to count it in minstret, accrue its exception flags, and perform its
+// CSR write: the new value is the operand (store_data) written, set into or
+// cleared from the old value (result, read in EX). All CSR state changes
+// therefore happen here, never earlier.
 
 `default_nettype none
 
@@ -31,6 +35,13 @@ module mem_stage
   output logic [3:0] dmem_be_o,
   output word_t      dmem_addr_o,
   output word_t      dmem_wdata_o,
+
+  // Commit (to csr_unit): the instruction commits without a trap
+  output logic       commit_o,
+  output logic       csr_we_o,
+  output csr_addr_t  csr_waddr_o,
+  output word_t      csr_wdata_o,
+  output logic [4:0] fflags_o,
 
   // Commit-point trap
   output logic       trap_o,
@@ -85,6 +96,18 @@ module mem_stage
   assign trap_cause_o = exc.cause;
   assign trap_pc_o    = ex_mem_i.pc;
   assign trap_tval_o  = exc.tval;
+
+  assign commit_o     = valid_i && !exc.valid;
+  assign csr_we_o     = commit_o && ex_mem_i.csr_we;
+  assign csr_waddr_o  = ex_mem_i.csr_addr;
+  always_comb begin
+    unique case (ex_mem_i.csr_op)
+      CSR_RS:  csr_wdata_o = ex_mem_i.result | ex_mem_i.store_data;
+      CSR_RC:  csr_wdata_o = ex_mem_i.result & ~ex_mem_i.store_data;
+      default: csr_wdata_o = ex_mem_i.store_data;      // CSR_RW
+    endcase
+  end
+  assign fflags_o     = commit_o ? ex_mem_i.fflags : 5'b00000;
 
   // ---- Data memory request ------------------------------------------------------------
 

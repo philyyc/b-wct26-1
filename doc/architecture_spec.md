@@ -1,6 +1,6 @@
 # System Architecture Specification
 
-**Version:** 0.96 (draft for review; frozen at Gate G2)
+**Version:** 0.97 (draft for review; frozen at Gate G2)
 **Task:** P1.1 of the [execution plan](execution_plan.md), together with [xtrig_isa_spec.md](xtrig_isa_spec.md)
 **Scope:** the RV32IM + Zicsr + Zfinx core, its FPU, the `Xtrig` coprocessor and the rules that keep all three timeable and verifiable
 
@@ -69,7 +69,7 @@ So **a single FP32 multiply-add in one cycle would set the clock below 90 MHz on
 ┌──────────────────────────────── SoC (integration/) ─────────────────────────────────┐
 │                                                                                     │
 │  ┌──────────────────────── core (risc_v_core/rtl) ────────────────────────────────┐ │
-│  │  IF ──► ID ──► EX ──────────────────► MEM ──► WB (commit, RVFI, fflags accrue) │ │
+│  │  IF ──► ID ──► EX ──────────► MEM (commit, CSRs, fflags) ──► WB (RVFI)       │ │
 │  │         │      │  ALU, branch, AGU                                             │ │
 │  │   3R1W regfile │                                                               │ │
 │  │   decoder      │  xu port mux (one op in flight, kill on flush)                │ │
@@ -100,8 +100,8 @@ The FP primitives are shared at **source** level: the FPU and the coprocessor ea
 | IF | Present the next PC to the instruction BRAM (synchronous read). Static not-taken prediction | No caches (A2). No C extension (A5), so every PC is 4-byte aligned |
 | ID | Decode, read the register file, detect hazards, check legality (including `Xtrig` I1–I5), resolve `rm` (DYN → `frm`) | Illegal encodings become a trap marker that travels with the instruction |
 | EX | Forwarding muxes, ALU, branch compare and target, address generation. Multi-cycle instructions issue on the `xu` port and **hold EX** until the response arrives | Branches and jumps resolve here, with a 2-instruction flush |
-| MEM | Data BRAM access, load/store misalignment and access-fault checks. **Commit point:** a trap is taken when its instruction reaches here | Misaligned accesses trap (no hardware support), matching `RISCV_FORMAL_ALIGNED_MEM` |
-| WB | Register write, `fflags` accrual, `minstret`, RVFI output | |
+| MEM | Data BRAM access, load/store misalignment and access-fault checks. **Commit point:** a trap is taken when its instruction reaches here; an instruction that reaches here without one commits, and its CSR write, `fflags` accrual and `minstret` count happen in this cycle | Misaligned accesses trap (no hardware support), matching `RISCV_FORMAL_ALIGNED_MEM` |
+| WB | Register write, RVFI output | A committed instruction cannot fail in WB, so the register write needs no further check |
 
 Forwarding runs from EX/MEM and MEM/WB to the three EX operands. Load data is not forwarded (AD10): it reaches a dependent instruction through the register file's write-first bypass, so a dependent instruction right after a load stalls for two cycles, and one with a single instruction in between stalls for one. A multi-cycle result appears at the EX output when its unit responds, so it forwards like an ALU result. **The interlock on coprocessor results (D4) is therefore a consequence of holding EX. It needs no separate hardware.**
 
@@ -130,8 +130,10 @@ The coprocessor's port is the same `xu` port, exported from the core top level. 
 ### 5.4 CSRs, `fcsr` and serialisation
 
 - The CSRs are those of plan task 2.4, plus `fcsr`, `frm` and `fflags` (Zfinx). `misa` reports I, M and X. F reads 0 under Zfinx.
-- **CSR instructions serialise.** A CSR instruction waits in ID until EX, MEM and WB are empty, then executes in EX as the oldest instruction. This makes `fflags` reads see every older accrual, and makes `frm` writes visible to every younger DYN instruction, with no extra forwarding. The cost is a few cycles per CSR instruction, which is negligible in the benchmarks.
-- `fflags` accrues at WB from the instruction's `rsp_flags`. Nothing else writes it except CSR instructions.
+- **All CSR state changes happen at the commit point (MEM)** (P2.4), for instructions that commit without a trap: CSR writes, the `minstret` count and `fflags` accrual. A trapping or squashed instruction therefore never changes a CSR, with no undo logic. The CSR unit (`csr_unit`) sits beside the pipeline in `core_top`, so the pipeline still sees CSRs only through ports.
+- **CSR instructions serialise.** A CSR instruction waits in ID while EX holds an instruction, and then reads its CSR in EX (combinationally from `csr_unit`). The slot ahead of it is then a bubble, so every older instruction has committed: `fflags` reads see every older accrual. Any instruction waits in ID while a CSR write is in EX or MEM, so it decodes after the write has committed: `frm`, `mstatus` and `mtvec` writes are visible to every younger instruction at decode (DYN resolution, and from P2.5 traps), with no extra forwarding. A CSR instruction costs one bubble when it follows an instruction directly, and an instruction after a CSR write two; this is negligible in the benchmarks.
+- `fflags` accrues at commit from the instruction's `rsp_flags`. Nothing else writes it except CSR instructions.
+- **Counters.** `mcycle` counts every cycle from reset, `minstret` every committed instruction. A CSR write to either takes effect in the cycle after it commits (the written value is what the next read sees, without the increment of the writing cycle), as Spike does.
 
 ### 5.5 Traps, interrupts and kill
 
@@ -345,3 +347,4 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8, AD9 and AD10 on 202
 | 0.94 | 2026-12-20 | §12: AD8 (`Xtrig` decode in the core decoder from P2.1) and AD9 (FENCE.I illegal, no Zifencei) added and confirmed |
 | 0.95 | 2026-12-20 | §5.1 and §12: AD10 (no load-data forwarding, 2-cycle load-use) added and confirmed. §9: first `make timing` results |
 | 0.96 | 2026-12-25 | §5.3: integer units of P2.3 (`core_top`, `xu_router`, multiplier and divider latencies). §9: `make timing` on `core_top`, and the ALU result-mux structure it led to |
+| 0.97 | 2026-12-26 | §4, §5.1 and §5.4 (P2.4): CSR writes, `fflags` accrual and `minstret` at the commit point (MEM) instead of WB; CSR serialisation by waiting in ID while EX holds an instruction or a CSR write is in EX or MEM, instead of waiting for an empty pipeline; counter write semantics |

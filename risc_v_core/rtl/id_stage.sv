@@ -1,4 +1,4 @@
-// Instruction decode stage (tasks P2.2, P2.3). Combinational.
+// Instruction decode stage (tasks P2.2-P2.4). Combinational.
 //
 // Decodes the instruction returned by the instruction memory, marks the
 // exceptions found in ID, chooses the forwarding source of each operand
@@ -7,21 +7,27 @@
 // addressed by rs1_o/rs2_o).
 //
 // Exceptions raised here (taken later, at the commit point):
-//   illegal instruction  decoder `illegal`, or an instruction class whose unit
-//                        is not in the pipeline yet (below); mtval = the word
+//   illegal instruction  decoder `illegal`; an access to a CSR that does not
+//                        exist, or a write to a read-only CSR (P2.4); or an
+//                        instruction class whose unit is not in the pipeline
+//                        yet (below); mtval = the word
 //   ECALL                environment call from M-mode; mtval = 0
 //   EBREAK               breakpoint; mtval = the PC
 // An instruction with an exception has every effect cleared (core_pkg).
 //
 // Instruction classes added by later tasks decode as illegal for now, so the
 // pipeline has a defined behaviour for every word (removed task by task):
-//   CSR instructions  P2.4      MRET  P2.5      Xtrig (custom-0)  P2.6
-// M instructions (P2.3) go to the multiplier or divider on the xu port.
+//   MRET  P2.5      Xtrig (custom-0)  P2.6
+// M instructions (P2.3) go to the multiplier or divider on the xu port. CSR
+// instructions (P2.4) read and write the CSR file (csr_unit) from EX and MEM;
+// their legality is checked here from the address (core_pkg::csr_access_legal),
+// so every illegal-instruction trap is raised in ID.
 // WFI is a no-op, which the privileged spec allows; P2.5 keeps it so unless
 // interrupts need otherwise. FENCE is a no-op (AD9).
 //
-// frm: the decoder resolves DYN for Xtrig from fcsr.frm. fcsr arrives with
-// the CSR unit (P2.4) and Xtrig with P2.6; until then frm is tied to RNE.
+// frm_i: fcsr.frm, from which the decoder resolves DYN for Xtrig. It is
+// current for the instruction in ID, because an instruction after a CSR write
+// waits in ID until the write has committed (hazard_unit).
 
 `default_nettype none
 
@@ -30,6 +36,7 @@ module id_stage
 (
   input  word_t     pc_i,
   input  word_t     inst_i,
+  input  rm_t       frm_i,            // fcsr.frm
 
   // Register-file read ports (combinational, write-first)
   output reg_addr_t rs1_o,
@@ -46,6 +53,7 @@ module id_stage
   // To hazard_unit
   output logic      rs1_used_o,
   output logic      rs2_used_o,
+  output logic      csr_o,            // a CSR instruction (serialises)
 
   // ID/EX payload
   output id_ex_t    id_ex_o
@@ -55,23 +63,25 @@ module id_stage
 
   decoder u_decoder (
     .inst_i (inst_i),
-    .frm_i  (RM_RNE),
+    .frm_i  (frm_i),
     .dec_o  (dec)
   );
 
   // ---- Exceptions -----------------------------------------------------------------
 
   logic not_yet_supported;
+  logic csr_illegal;
   exc_t exc;
 
-  // M (XU_MUL, XU_DIV) is supported from P2.3; XU_FPU is never decoded before
-  // Phase 3, and Xtrig follows with the coprocessor port (P2.6).
-  assign not_yet_supported = dec.csr || dec.mret ||
-                             (dec.xu_unit == XU_FPU) || (dec.xu_unit == XU_XTRIG);
+  // M (XU_MUL, XU_DIV) is supported from P2.3 and CSR instructions from P2.4;
+  // XU_FPU is never decoded before Phase 3, and Xtrig follows with the
+  // coprocessor port (P2.6).
+  assign not_yet_supported = dec.mret || (dec.xu_unit == XU_FPU) || (dec.xu_unit == XU_XTRIG);
+  assign csr_illegal       = dec.csr && !csr_access_legal(dec.csr_addr, dec.csr_write);
 
   always_comb begin
     exc = '{valid: 1'b0, cause: EXC_ILLEGAL_INSN, tval: '0};
-    if (dec.illegal || not_yet_supported) begin
+    if (dec.illegal || not_yet_supported || csr_illegal) begin
       exc = '{valid: 1'b1, cause: EXC_ILLEGAL_INSN, tval: inst_i};
     end else if (dec.ecall) begin
       exc = '{valid: 1'b1, cause: EXC_ECALL_M, tval: '0};
@@ -122,6 +132,11 @@ module id_stage
     id_ex_o.xu_unit      = exc.valid ? XU_NONE : dec.xu_unit;
     id_ex_o.xu_op        = dec.xu_op;
     id_ex_o.xu_rm        = dec.xu_rm;
+    id_ex_o.csr          = dec.csr && !exc.valid;
+    id_ex_o.csr_write    = dec.csr_write && !exc.valid;
+    id_ex_o.csr_op       = dec.csr_op;
+    id_ex_o.csr_use_imm  = dec.csr_use_imm;
+    id_ex_o.csr_addr     = dec.csr_addr;
     id_ex_o.exc          = exc;
   end
 
@@ -129,13 +144,14 @@ module id_stage
   assign rs2_o      = dec.rs2;
   assign rs1_used_o = dec.rs1_used;
   assign rs2_used_o = dec.rs2_used;
+  assign csr_o      = dec.csr;
 
-  // Decoder outputs used from later tasks (CSR P2.4) and the no-op flags;
-  // result_sel is implied by xu_unit and mem_read. Collected here so lint
-  // reports any other unused signal.
+  // result_sel is implied by xu_unit, csr and mem_read. csr_read has no use:
+  // no CSR has a side effect when read, so every CSR instruction reads.
+  // FENCE and WFI are no-ops. Collected here so lint reports any other unused
+  // signal.
   logic unused_dec;
-  assign unused_dec = ^{dec.result_sel, dec.csr_read, dec.csr_write, dec.csr_op,
-                        dec.csr_use_imm, dec.csr_addr, dec.fence, dec.wfi};
+  assign unused_dec = ^{dec.result_sel, dec.csr_read, dec.fence, dec.wfi};
 
 endmodule
 

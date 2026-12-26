@@ -1,17 +1,20 @@
-// Timing wrapper for core_pipeline (`make timing`, architecture spec §9).
+// Timing wrapper for core_top (`make timing`, architecture spec §9).
 //
-// Registers every input and output of the pipeline, so each path that the
+// core_top is the pipeline with the multiplier and divider (P2.3), so their
+// paths are measured together with the pipeline's.
+//
+// Registers every input and output of the core, so each path that the
 // proxy check measures starts and ends at a flip-flop, as in the SoC:
 //   - imem_rdata_i and dmem_rdata_i model the BRAM output registers (the
 //     pipeline decodes the instruction and aligns load data straight from
 //     them, so these paths are real);
 //   - the request outputs model the BRAM input registers;
 //   - trap_vector_i models mtvec.
-// The extra registers change no logic inside the pipeline. Not for simulation.
+// The extra registers change no logic inside the core. Not for simulation.
 
 `default_nettype none
 
-module core_pipeline_timing
+module core_top_timing
   import core_pkg::*;
 (
   input  logic       clk_i,
@@ -56,7 +59,7 @@ module core_pipeline_timing
     trap_vector_q <= trap_vector_i;
   end
 
-  core_pipeline u_core_pipeline (
+  core_top u_core_top (
     .clk_i         (clk_i),
     .rst_i         (rst_q),
     .imem_req_o    (imem_req),

@@ -9,8 +9,8 @@ Shared FP32 building blocks, used at source level by both the Zfinx FPU (`risc_v
 | `lzc` | Parameterised leading-zero count |
 | `shift_right_sticky` | Right shift that ORs shifted-out bits into a sticky bit |
 | `fp_round` | Round and pack per `rm`, with subnormal results and OF/UF/NX flags |
-| `mul_pipe` | Pipelined multiplier for DSP inference; the only module allowed to use `*` on signals |
-| `fp_lib_top` | Lint and synthesis wrapper that instantiates every module |
+| [`mul_pipe`](rtl/mul_pipe.sv) | Pipelined multiplier for DSP inference; the only module allowed to use `*` on signals. Done early, in P2.3, for the core's multiplier (17 × 17 signed slices); tested by [`test_mul_pipe.py`](tb/test_mul_pipe.py) for three parameter sets |
+| `fp_lib_top` | Lint and synthesis wrapper that instantiates every module. Until it exists, the Makefile lints and synthesises `mul_pipe` on its own (`TOPS`) |
 
 - `rtl/`    – the modules above
 - `tb/`     – cocotb tests against Python and SoftFloat-derived vectors

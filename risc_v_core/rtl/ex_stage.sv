@@ -1,11 +1,15 @@
-// Execute stage (task P2.2). Combinational.
+// Execute stage (tasks P2.2, P2.3). Combinational.
 //
 // Selects the operands through the forwarding muxes, runs the ALU and the
 // branch unit, and builds the EX/MEM payload (architecture spec §5.1). The
 // mux selects were chosen in ID (forward_unit) and arrive registered with the
 // instruction, so no comparator sits in front of the ALU (timing rule T6):
 //   - result = ALU output: the rd value, a load/store address, or the link
-//     value pc + 4 of JAL/JALR;
+//     value pc + 4 of JAL/JALR; for an instruction on the xu port, the
+//     unit's response (xu_issue holds EX until it arrives, and ex_mem_o is
+//     taken only in the response cycle), so it forwards like an ALU result.
+//     The response enters through the ALU's ext input, which merges it
+//     ahead of the adder's output mux rather than after it (alu.sv, timing);
 //   - store_data = rs2 after forwarding (lane placement is done in MEM).
 //
 // Control transfer: a taken branch or jump without an exception asserts
@@ -15,8 +19,8 @@
 // redirect or write rd. An instruction that already carries an exception
 // from ID passes it on unchanged (its branch/jump flags are already clear).
 //
-// rs1_o and rs2_o are the operand values after forwarding. They feed the RVFI
-// tracker, and from P2.3 the operand bus of the xu port.
+// rs1_o and rs2_o are the operand values after forwarding. They feed the xu
+// operand bus (xu_issue) and, through it, the RVFI tracker.
 
 `default_nettype none
 
@@ -29,6 +33,9 @@ module ex_stage
   // Forwarded values
   input  word_t     mem_fwd_i,          // EX result of the instruction in MEM
   input  word_t     wb_fwd_i,           // ALU result of the instruction in WB (never load data)
+
+  // Response of the xu unit (valid in the cycle the instruction leaves EX)
+  input  word_t     xu_rsp_data_i,
 
   output word_t     rs1_o,
   output word_t     rs2_o,
@@ -73,10 +80,12 @@ module ex_stage
   end
 
   alu u_alu (
-    .op_i     (id_ex_i.alu_op),
-    .a_i      (op_a),
-    .b_i      (op_b),
-    .result_o (alu_result)
+    .op_i      (id_ex_i.alu_op),
+    .a_i       (op_a),
+    .b_i       (op_b),
+    .ext_sel_i (id_ex_i.xu_unit != XU_NONE),
+    .ext_i     (xu_rsp_data_i),
+    .result_o  (alu_result)
   );
 
   // ---- Branch unit ----------------------------------------------------------------
@@ -122,6 +131,10 @@ module ex_stage
     ex_mem_o.mem_unsigned = id_ex_i.mem_unsigned;
     ex_mem_o.exc          = exc;
   end
+
+  // The xu operation and rounding mode go to the unit from ID/EX (xu_issue).
+  logic unused_xu;
+  assign unused_xu = ^{id_ex_i.xu_op, id_ex_i.xu_rm};
 
 endmodule
 

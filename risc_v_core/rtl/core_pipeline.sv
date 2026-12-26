@@ -1,17 +1,19 @@
-// Five-stage in-order RV32I pipeline (task P2.2; architecture spec §5.1).
+// Five-stage in-order RV32IM pipeline (tasks P2.2, P2.3; architecture spec §5.1).
 //
 //   IF   if_stage     fetch PC, next-PC select; synchronous instruction memory
 //   ID   id_stage     decode, register-file read, exceptions found in ID,
 //                     forwarding select (forward_unit, registered into ID/EX)
 //   EX   ex_stage     forwarding muxes, ALU, branch unit, misaligned target
+//        xu_issue     issue on the xu port, EX hold, operand hold, kill
 //   MEM  mem_stage    data-memory request, misaligned access, commit point
 //   WB   wb_stage     load data, register-file write
-//   hazard_unit       load-use stall, branch flush, trap flush, next-PC select
+//   hazard_unit       load-use stall, EX hold, branch flush, trap flush,
+//                     next-PC select
 //   core_rvfi         RVFI retirement port (only with RISCV_FORMAL)
 //
 // This module is the pipeline on its own: it can be simulated and proved
-// without the CSR unit, the trap unit or the multi-cycle units, which later
-// tasks attach through the ports below and through hazard_unit. It holds the
+// without the CSR unit, the trap unit or the multi-cycle units, which attach
+// through the ports below (core_top) and through hazard_unit. It holds the
 // pipeline registers; the stage modules are combinational.
 //
 // Timing:
@@ -24,6 +26,11 @@
 //     register file in ID, not through EX forwarding). Taken branch or jump:
 //     two bubbles (resolved in EX, static not-taken prediction). Trap: three
 //     bubbles (taken in MEM).
+//   - xu instruction (M; later FPU and Xtrig): EX holds from its issue cycle
+//     to the response handshake, W + L cycles in all, where W is the number
+//     of cycles req_ready_i is low after the request is raised and L the
+//     unit's latency; that is W + L bubbles. Its result forwards like an ALU
+//     result.
 //
 // Memory ports (BRAM, no wait states, plan A2):
 //   imem  read: rdata is the word at the address of the last cycle with
@@ -39,7 +46,11 @@
 // next from trap_vector_i (sampled in that cycle; must be 4-byte aligned).
 // The trapping instruction retires without writing rd or memory.
 //
-// Instructions whose units come in later tasks (M, CSR, MRET, Xtrig) raise an
+// xu port (doc/coprocessor_interface.md; core side in xu_issue): one request
+// bus shared by every unit, with xu_unit_o naming the unit of the instruction
+// in EX. core_top routes the request and the response (xu_router).
+//
+// Instructions whose units come in later tasks (CSR, MRET, Xtrig) raise an
 // illegal-instruction exception for now (id_stage).
 //
 // Parameters:
@@ -73,7 +84,20 @@ module core_pipeline
   output exc_cause_e  trap_cause_o,
   output word_t       trap_pc_o,
   output word_t       trap_tval_o,
-  input  word_t       trap_vector_i
+  input  word_t       trap_vector_i,
+
+  // xu port (core side)
+  output xu_unit_e    xu_unit_o,
+  output logic        xu_req_valid_o,
+  input  logic        xu_req_ready_i,
+  output xu_op_t      xu_req_op_o,
+  output rm_t         xu_req_rm_o,
+  output word_t       xu_req_a_o,
+  output word_t       xu_req_b_o,
+  input  logic        xu_rsp_valid_i,
+  output logic        xu_rsp_ready_o,
+  input  word_t       xu_rsp_data_i,
+  output logic        xu_kill_o
 
 `ifdef RISCV_FORMAL
   ,
@@ -106,8 +130,10 @@ module core_pipeline
 
   pc_sel_e pc_sel;
   logic    stall_front;
+  logic    hold_ex;
   logic    flush_front;
   logic    flush_ex;
+  logic    ex_xu_wait;
 
   // ---- IF -------------------------------------------------------------------------------
 
@@ -209,10 +235,12 @@ module core_pipeline
 
   assign id_ex_load = if_id_valid_q && !stall_front && !flush_front;
 
+  // While EX is held, its instruction stays; otherwise the next one (or a
+  // bubble) enters. hold_ex is never set together with a flush of EX.
   always_ff @(posedge clk_i) begin
     if (rst_i) begin
       id_ex_valid_q <= 1'b0;
-    end else begin
+    end else if (!hold_ex) begin
       id_ex_valid_q <= id_ex_load;
     end
   end
@@ -233,6 +261,7 @@ module core_pipeline
     .id_ex_i    (id_ex_q),
     .mem_fwd_i  (ex_mem_q.result),
     .wb_fwd_i   (mem_wb_q.result),
+    .xu_rsp_data_i (xu_rsp_data_i),
     .rs1_o      (ex_rs1),
     .rs2_o      (ex_rs2),
     .redirect_o (ex_redirect),
@@ -240,16 +269,34 @@ module core_pipeline
     .ex_mem_o   (ex_mem_d)
   );
 
-`ifndef RISCV_FORMAL
-  // The forwarded operands feed RVFI, and from P2.3 the xu operand bus.
-  logic unused_ex_operands;
-  assign unused_ex_operands = ^{ex_rs1, ex_rs2};
-`endif
+  xu_issue u_xu_issue (
+    .clk_i       (clk_i),
+    .rst_i       (rst_i),
+    .ex_load_i   (id_ex_load),
+    .ex_valid_i  (id_ex_valid_q),
+    .ex_unit_i   (id_ex_q.xu_unit),
+    .ex_op_i     (id_ex_q.xu_op),
+    .ex_rm_i     (id_ex_q.xu_rm),
+    .ex_rs1_i    (ex_rs1),
+    .ex_rs2_i    (ex_rs2),
+    .flush_ex_i  (flush_ex),
+    .wait_o      (ex_xu_wait),
+    .unit_o      (xu_unit_o),
+    .req_valid_o (xu_req_valid_o),
+    .req_ready_i (xu_req_ready_i),
+    .req_op_o    (xu_req_op_o),
+    .req_rm_o    (xu_req_rm_o),
+    .req_a_o     (xu_req_a_o),
+    .req_b_o     (xu_req_b_o),
+    .rsp_valid_i (xu_rsp_valid_i),
+    .rsp_ready_o (xu_rsp_ready_o),
+    .kill_o      (xu_kill_o)
+  );
 
-  // EX/MEM
+  // EX/MEM: an instruction leaves EX unless it is squashed or held.
   logic ex_mem_load;
 
-  assign ex_mem_load = id_ex_valid_q && !flush_ex;
+  assign ex_mem_load = id_ex_valid_q && !flush_ex && !hold_ex;
 
   always_ff @(posedge clk_i) begin
     if (rst_i) begin
@@ -326,6 +373,7 @@ module core_pipeline
     .ex_rd_we_i     (id_ex_q.rd_we),
     .ex_rd_i        (id_ex_q.rd),
     .ex_redirect_i  (ex_redirect),
+    .ex_xu_wait_i   (ex_xu_wait),
     .mem_valid_i    (ex_mem_valid_q),
     .mem_mem_read_i (ex_mem_q.mem_read),
     .mem_rd_we_i    (ex_mem_q.rd_we),
@@ -333,6 +381,7 @@ module core_pipeline
     .mem_trap_i     (mem_trap),
     .pc_sel_o       (pc_sel),
     .stall_front_o  (stall_front),
+    .hold_ex_o      (hold_ex),
     .flush_front_o  (flush_front),
     .flush_ex_o     (flush_ex)
   );
@@ -348,6 +397,17 @@ module core_pipeline
   assign rvfi_id_rs1 = (id_rs1_used && !id_ex_d.exc.valid) ? id_rs1 : '0;
   assign rvfi_id_rs2 = (id_rs2_used && !id_ex_d.exc.valid) ? id_rs2 : '0;
 
+  // Source values in program order. An xu instruction leaves EX after its
+  // issue cycle, when the forwarding sources have drained: its operands are
+  // then on the request bus (from the operand-hold register).
+  logic  ex_is_xu;
+  word_t rvfi_ex_rs1;
+  word_t rvfi_ex_rs2;
+
+  assign ex_is_xu    = id_ex_q.xu_unit != XU_NONE;
+  assign rvfi_ex_rs1 = ex_is_xu ? xu_req_a_o : ex_rs1;
+  assign rvfi_ex_rs2 = ex_is_xu ? xu_req_b_o : ex_rs2;
+
   core_rvfi u_core_rvfi (
     .clk_i            (clk_i),
     .rst_i            (rst_i),
@@ -356,8 +416,8 @@ module core_pipeline
     .id_rs1_addr_i    (rvfi_id_rs1),
     .id_rs2_addr_i    (rvfi_id_rs2),
     .ex_mem_load_i    (ex_mem_load),
-    .ex_rs1_rdata_i   (ex_rs1),
-    .ex_rs2_rdata_i   (ex_rs2),
+    .ex_rs1_rdata_i   (rvfi_ex_rs1),
+    .ex_rs2_rdata_i   (rvfi_ex_rs2),
     .ex_redirect_i    (ex_redirect),
     .ex_target_i      (ex_target),
     .mem_wb_load_i    (mem_wb_load),

@@ -9,7 +9,8 @@ Contents:
 - instruction encoders for every format (used to build test programs),
 - `decode(word, frm, xtrig_mask)`, the expected `core_pkg::decoded_t`,
 - `pack_decoded` / `unpack_decoded`, the struct layout as cocotb sees it,
-- `alu(op, a, b)` and `branch(...)`, the expected ALU and branch-unit results.
+- `alu(op, a, b)` and `branch(...)`, the expected ALU and branch-unit results,
+- `muldiv(name, a, b)`, the expected M-extension result (multiplier, divider).
 """
 
 from __future__ import annotations
@@ -307,6 +308,42 @@ def branch(kind: str, cmp: str, pc: int, rs1: int, rs2: int, imm: int) -> tuple[
         target = (pc + imm) & MASK32
     taken = kind in ("jal", "jalr") or (kind == "branch" and cond)
     return int(taken), target, int(taken and target % 4 != 0)
+
+
+def muldiv(name: str, a: int, b: int) -> int:
+    """Result of an M instruction, from the ISA manual's definitions.
+
+    Products are formed exactly on Python integers and the wanted word taken
+    out. Division rounds toward zero; division by zero gives all ones (rem: the
+    dividend), and the signed overflow -2^31 / -1 gives -2^31 (rem: 0).
+    """
+    sa, sb = to_signed(a), to_signed(b)
+    if name == "mul":
+        r = a * b
+    elif name == "mulh":
+        r = (sa * sb) >> 32
+    elif name == "mulhsu":
+        r = (sa * b) >> 32
+    elif name == "mulhu":
+        r = (a * b) >> 32
+    elif name in ("div", "rem"):
+        if sb == 0:
+            q, rem = -1, sa
+        elif sa == -(1 << 31) and sb == -1:
+            q, rem = sa, 0
+        else:
+            q = abs(sa) // abs(sb) * (1 if (sa < 0) == (sb < 0) else -1)
+            rem = sa - q * sb
+        r = q if name == "div" else rem
+    elif name in ("divu", "remu"):
+        if b == 0:
+            q, rem = MASK32, a
+        else:
+            q, rem = a // b, a % b
+        r = q if name == "divu" else rem
+    else:
+        raise ValueError(name)
+    return r & MASK32
 
 
 # ---- Operand generators ---------------------------------------------------------------

@@ -1,6 +1,7 @@
-// Stall, flush and redirect control of the 5-stage pipeline (task P2.2). Combinational.
+// Stall, flush and redirect control of the 5-stage pipeline (tasks P2.2, P2.3).
+// Combinational.
 //
-// Three events, in priority order (architecture spec §5.1, §5.5):
+// Four events, in priority order (architecture spec §5.1, §5.5):
 //
 //   1. Trap at the commit point (mem_trap_i): the instruction in MEM has an
 //      exception. It goes on to WB (to retire as trapped, with no effect), the
@@ -20,18 +21,27 @@
 //      A load in MEM does not stall a reader if the instruction in EX also
 //      writes that register: that newer value is forwarded from MEM.
 //
-// A load in EX cannot redirect, so events 2 and 3 never coincide. When 1 and
-// 3 coincide, the flush wins: the stalled instructions are squashed anyway.
+//   4. EX hold (P2.3): the instruction in EX waits for its multi-cycle unit
+//      on the xu port (xu_issue). EX, ID and IF hold and a bubble enters MEM,
+//      until the cycle of the response handshake. The load-use logic needs no
+//      change: an instruction held in ID re-evaluates its stall every cycle,
+//      and the loads ahead of it drain to WB meanwhile.
+//
+// A load in EX cannot redirect, so events 2 and 3 never coincide; an xu
+// instruction never redirects, so 2 and 4 never coincide either. When 1
+// coincides with 3 or 4, the flush wins: the held instructions are squashed
+// anyway (an xu operation in EX is then killed by xu_issue).
 //
 // Outputs (the pipeline registers live in core_pipeline):
 //   pc_sel_o       next fetch address: PC_TRAP, PC_BRANCH or PC_SEQ
-//   stall_front_o  IF and ID hold, and no fetch is issued (raw load-use;
-//                  ignored by the stage registers when a flush is active)
+//   stall_front_o  IF and ID hold, and no fetch is issued (load-use or EX
+//                  hold; ignored by the stage registers when a flush is active)
+//   hold_ex_o      the instruction in EX stays there, and MEM gets a bubble
 //   flush_front_o  the instructions in IF and ID are squashed
 //   flush_ex_o     the instruction in EX is squashed
 //
-// Later tasks add stall and flush sources here: EX held by a multi-cycle unit
-// (P2.3, P2.6), CSR serialisation (P2.4), interrupts and MRET (P2.5).
+// Later tasks add stall and flush sources here: CSR serialisation (P2.4),
+// interrupts and MRET (P2.5).
 
 `default_nettype none
 
@@ -51,6 +61,7 @@ module hazard_unit
   input  logic      ex_rd_we_i,
   input  reg_addr_t ex_rd_i,
   input  logic      ex_redirect_i,   // taken branch or jump, no exception
+  input  logic      ex_xu_wait_i,    // waiting for its xu unit (xu_issue)
 
   // Instruction in MEM
   input  logic      mem_valid_i,
@@ -61,6 +72,7 @@ module hazard_unit
 
   output pc_sel_e   pc_sel_o,
   output logic      stall_front_o,
+  output logic      hold_ex_o,
   output logic      flush_front_o,
   output logic      flush_ex_o
 );
@@ -95,7 +107,8 @@ module hazard_unit
     end
   end
 
-  assign stall_front_o = load_use;
+  assign stall_front_o = load_use || ex_xu_wait_i;
+  assign hold_ex_o     = ex_xu_wait_i && !mem_trap_i;
   assign flush_front_o = mem_trap_i || ex_redirect_i;
   assign flush_ex_o    = mem_trap_i;
 

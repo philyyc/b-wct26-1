@@ -1,23 +1,18 @@
-"""cocotb tests for the 5-stage pipeline core_pipeline (task P2.2), and their pytest entry point.
+"""cocotb tests for the 5-stage pipeline core_pipeline (tasks P2.2, P2.3), and their pytest entry point.
 
-The pipeline is tested on its own, with no CSR, trap or multi-cycle unit:
+The pipeline is tested on its own, with no CSR unit, trap unit or real
+multi-cycle unit: core_tb.Harness models the memories and the trap unit, and
+an xu_port.XuStub answers the xu port with random request back-pressure and
+random latency (1 to 6 cycles by default), computing M results in Python.
+Every retirement is checked in lock-step with the ISS, every cycle of the xu
+port against the protocol rules, and every retirement gap exactly
+(core_tb.py lists the checks).
 
-  - The testbench models the instruction and data memories (synchronous,
-    one-cycle read latency, instruction data held while imem_req_o is low) and
-    the trap unit: trap_vector_i is either a fixed handler address or, in
-    "skip" mode, the trapping instruction's PC + 4, so random programs can
-    continue past any exception.
-  - The core is built with RISCV_FORMAL. Every retirement on RVFI is checked in
-    lock-step against rv32_iss.Rv32Iss: all RVFI fields, so register values
-    after forwarding (rs1/rs2_rdata), results, next PC, memory accesses and
-    traps. Every trap_o pulse is checked against the ISS (cause, PC, mtval).
-  - Timing is checked exactly: the number of cycles between two retirements
-    must be 1; 3 for a reader right after a load and 2 for a reader one
-    instruction later (load data reaches readers through the register file,
-    AD10); 3 after a taken branch or jump (2 bubbles); 4 after a trap (3
-    bubbles). An unnecessary stall or a missing one fails the test.
-  - Every fetch address is 4-byte aligned, also on a squashed (wrong) path.
-  - At the end, the data memory seen by the core equals the ISS's.
+Directed tests cover forwarding, load-use, branches, traps, the trap vector,
+and the xu port (P2.3): issue with forwarded operands, the operand hold while
+the unit back-pressures, the result forwarded to every kind of consumer, an
+xu instruction killed in its issue cycle by an older trap, and squashed by a
+taken branch. Random programs mix every instruction class, M included.
 
 Random tests are reproducible with COCOTB_RANDOM_SEED (doc/build_system.md).
 """
@@ -29,208 +24,10 @@ from collections import Counter
 from pathlib import Path
 
 import cocotb
-from cocotb.clock import Clock
-from cocotb.triggers import ReadOnly, RisingEdge, Timer
 
-import rv32_ref as ref
-from rv32_iss import (EBREAK, ECALL, FENCE, HALT_WORD, MRET, WFI, Asm, Memory, Retire, Rv32Iss,
-                      reads_for_stall)
-
-CLK_PERIOD_NS = 10
-RESET_PC = 0x0000_0000
-TRAP_HANDLER = 0x0000_8000     # fixed-vector mode
-DATA_BASE = 0x0001_0000        # data region (never executed)
-DATA_WORDS = 1024
-DATA_REG = 31                  # random programs keep the data base here
-JALR_REG = 30                  # and use this one only as a JALR base
-
-
-# ---- Harness ------------------------------------------------------------------------------
-
-
-class Harness:
-    def __init__(self, dut, program: list[int], *, trap_mode: str = "skip",
-                 handler: list[int] | None = None, data_seed: int = 1) -> None:
-        self.dut = dut
-        self.mem = Memory()
-        self.mem.load_program(RESET_PC, program)
-        drng = random.Random(data_seed)
-        self.mem.load_program(DATA_BASE, [drng.getrandbits(32) for _ in range(DATA_WORDS)])
-        if handler is not None:
-            self.mem.load_program(TRAP_HANDLER, handler)
-        self.trap_mode = trap_mode
-        self.iss = Rv32Iss(self.mem.copy(), RESET_PC, self.vector)
-        self.retired: list[Retire] = []
-        self.cycle = 0
-        self.last_retire_cycle: int | None = None
-        self.gaps: list[int | None] = []
-        self.stats: Counter = Counter()
-
-    def vector(self, trap_pc: int) -> int:
-        return (trap_pc + 4) & ref.MASK32 if self.trap_mode == "skip" else TRAP_HANDLER
-
-    async def reset(self) -> None:
-        dut = self.dut
-        cocotb.start_soon(Clock(dut.clk_i, CLK_PERIOD_NS, unit="ns").start())
-        dut.rst_i.value = 1
-        dut.imem_rdata_i.value = 0
-        dut.dmem_rdata_i.value = 0
-        dut.trap_vector_i.value = 0
-        for _ in range(3):
-            await RisingEdge(dut.clk_i)
-        dut.rst_i.value = 0
-
-    async def run(self, max_cycles: int = 100_000) -> list[Retire]:
-        """Run until the program's halt instruction retires; check every cycle."""
-        await self.reset()
-        dut = self.dut
-        while True:
-            await ReadOnly()
-            imem_req = int(dut.imem_req_o.value)
-            imem_addr = int(dut.imem_addr_o.value)
-            dmem_req = int(dut.dmem_req_o.value)
-            dmem = (int(dut.dmem_we_o.value), int(dut.dmem_be_o.value),
-                    int(dut.dmem_addr_o.value), int(dut.dmem_wdata_o.value))
-            # The instruction in WB retires before the one raising trap_o in MEM.
-            done = self.check_retirement()
-            trap = self.sample_trap()
-            if trap is not None:
-                self.pending_traps.append(trap)
-            await RisingEdge(dut.clk_i)
-            self.cycle += 1
-            if done:
-                break
-            if self.cycle >= max_cycles:
-                tail = [(hex(r.pc_rdata), r.name, r.trap) for r in self.retired[-8:]]
-                raise AssertionError(f"no halt after {max_cycles} cycles; last retired: {tail}")
-            # Memories respond after the edge; the trap unit drives the vector
-            # from the (registered) PC of the instruction now in MEM.
-            await Timer(1, unit="ns")
-            if imem_req:
-                assert imem_addr % 4 == 0, f"fetch from misaligned address {imem_addr:#x}"
-                dut.imem_rdata_i.value = self.mem.read(imem_addr)
-            if dmem_req:
-                we, be, addr, wdata = dmem
-                assert addr % 4 == 0, f"dmem address {addr:#x} not word-aligned"
-                if we:
-                    self.mem.write(addr, wdata, be)
-                else:
-                    dut.dmem_rdata_i.value = self.mem.read(addr)
-            dut.trap_vector_i.value = self.vector(int(dut.trap_pc_o.value))
-        self.check_memory()
-        return self.retired
-
-    pending_traps: list
-
-    def sample_trap(self):
-        if int(self.dut.trap_o.value):
-            return (int(self.dut.trap_cause_o.value), int(self.dut.trap_pc_o.value),
-                    int(self.dut.trap_tval_o.value))
-        return None
-
-    def check_retirement(self) -> bool:
-        dut = self.dut
-        if not int(dut.rvfi_valid_o.value):
-            return False
-        exp = self.iss.step()
-        got = {f: int(getattr(dut, f"rvfi_{f}_o").value) for f in Retire.RVFI_FIELDS}
-        where = f"retirement {len(self.retired)} (pc {exp.pc_rdata:#010x}, {exp.name})"
-        diffs = [f"{f}: got {got[f]:#x}, expected {getattr(exp, f):#x}"
-                 for f in Retire.RVFI_FIELDS if got[f] != getattr(exp, f)]
-        assert not diffs, f"{where}: " + "; ".join(diffs)
-        assert int(dut.rvfi_order_o.value) == len(self.retired), f"{where}: rvfi_order"
-
-        # A trap is reported on trap_o the cycle before it retires.
-        if exp.trap:
-            assert self.pending_traps, f"{where}: retired as trapped without trap_o"
-            got_trap = self.pending_traps.pop(0)
-            assert got_trap == (exp.cause, exp.pc_rdata, exp.tval), (
-                f"{where}: trap port (cause, pc, tval) = {got_trap}, expected "
-                f"{(exp.cause, exp.pc_rdata, exp.tval)}")
-        assert not self.pending_traps, f"{where}: trap_o raised for an instruction that did not trap"
-
-        self.check_timing(exp, where)
-        self.retired.append(exp)
-        return exp.insn == HALT_WORD
-
-    def check_timing(self, exp: Retire, where: str) -> None:
-        """Check the cycles since the previous retirement against the pipeline's timing.
-
-        Load data is never forwarded (AD10): a reader waits in ID until the
-        load is in WB. Right after the load that is 2 bubbles; with one
-        instruction in between, 1 bubble, unless that instruction stalled
-        itself (the load is then already in WB) or overwrote the register
-        (its value is forwarded instead).
-        """
-        gap = None if self.last_retire_cycle is None else self.cycle - self.last_retire_cycle
-        if gap is not None:
-            prev = self.retired[-1]
-            prev2 = self.retired[-2] if len(self.retired) >= 2 else None
-            regs, exact = reads_for_stall(exp.insn)
-            near = prev.load_rd                                   # load right before
-            far = 0                                               # load two before
-            if prev2 is not None and prev2.load_rd and self.gaps[-1] == 1 \
-                    and prev.rd_addr != prev2.load_rd:
-                far = prev2.load_rd
-            if prev.trap:
-                allowed, kind = {4}, "trap"
-            elif prev.redirect:
-                allowed, kind = {3}, "taken"
-            elif not exact and (near or far):
-                allowed, kind = ({1, 2, 3} if near else {1, 2}), "load_then_illegal"
-            elif near and near in regs:
-                allowed, kind = {3}, "load_use_1"
-            elif far and far in regs:
-                allowed, kind = {2}, "load_use_2"
-            else:
-                allowed, kind = {1}, "seq"
-            self.stats[kind] += 1
-            assert gap in allowed, (
-                f"{where}: {gap} cycles after the previous retirement ({prev.name} at "
-                f"{prev.pc_rdata:#010x}), expected {sorted(allowed)} ({kind})")
-        self.gaps.append(gap)
-        self.last_retire_cycle = self.cycle
-
-    def check_memory(self) -> None:
-        for i in range(DATA_WORDS):
-            addr = DATA_BASE + 4 * i
-            assert self.mem.read(addr) == self.iss.mem.read(addr), (
-                f"data memory at {addr:#x}: core wrote {self.mem.read(addr):#010x}, "
-                f"ISS has {self.iss.mem.read(addr):#010x}")
-
-
-async def run_program(dut, program: list[int], **kwargs) -> Harness:
-    h = Harness(dut, program, **kwargs)
-    h.pending_traps = []
-    await h.run()
-    return h
-
-
-def init_regs(a: Asm, rng: random.Random, regs=range(1, 32)) -> None:
-    """Give registers known values. The register file is not reset, so every
-    program writes each register before it reads it (the ISS starts at 0)."""
-    for r in regs:
-        a.li(r, rng.getrandbits(32))
-
-
-def zero_regs(a: Asm) -> None:
-    for r in range(1, 32):
-        a.addi(r, 0, 0)
-
-
-def forwarding_distances(retired: list[Retire]) -> Counter:
-    """How far back (in retirements) each source's producer was: 1, 2, 3 or more."""
-    c: Counter = Counter()
-    last_write: dict[int, int] = {}
-    for n, r in enumerate(retired):
-        for rs in {r.rs1_addr, r.rs2_addr} - {0}:
-            if rs in last_write:
-                c[min(n - last_write[rs], 4)] += 1
-        if r.rd_addr:
-            last_write[r.rd_addr] = n
-        if r.trap or r.redirect:
-            last_write = {k: v - 10 for k, v in last_write.items()}  # flush breaks adjacency
-    return c
+from core_tb import (DATA_BASE, DATA_REG, TRAP_HANDLER, forwarding_distances, init_regs,
+                     random_program, run_program, xu_forwarding, xu_hazard_program, zero_regs)
+from rv32_iss import EBREAK, ECALL, FENCE, MRET, WFI, Asm
 
 
 # ---- Directed tests ----------------------------------------------------------------------
@@ -392,7 +189,7 @@ async def traps(dut):
     a.word(EBREAK)
     a.word(MRET)                              # not yet supported: illegal
     a.r("add", 5, 1, 2)
-    a.word(0x0220_8033)                       # mul x0? (mul x0,x1,x2): illegal for now
+    a.word(0x0220_8033)                       # mul x0, x1, x2: legal from P2.3, no write
     a.word(0x3420_2573)                       # csrrs a0, mcause, x0: illegal for now
     a.word(0x0000_850B)                       # trig.sin a0, ra: illegal for now
     a.word(WFI)                               # no-op
@@ -441,74 +238,85 @@ async def trap_handler_vector(dut):
     assert got == exp, got
 
 
-# ---- Random programs -----------------------------------------------------------------------
-
-POOL = [1, 2, 3, 4, 5, 6, 7, 8]
-R_OPS = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
-I_OPS = ["addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai"]
-TRAP_WORDS = [ECALL, EBREAK, MRET, 0x0220_8033, 0x0251_5033, 0x3420_2573, 0x0000_850B,
-              0x0000_0000, 0xFFFF_FFFF]
+# ---- xu port (P2.3) ----------------------------------------------------------------------
 
 
-def random_program(rng: random.Random, length: int) -> list[int]:
-    """A random program that ends: every branch and jump goes forward."""
+@cocotb.test()
+async def xu_hazards(dut):
+    """M instructions with forwarding, load-use and dependent consumers (random stub latency)."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    h = await run_program(dut, xu_hazard_program(rng).assemble(), data_seed=rng.getrandbits(32))
+    fwd = xu_forwarding(h.retired)
+    dut._log.info(f"gaps: {dict(h.stats)}; xu forwarding: {dict(fwd)}; "
+                  f"port: {h.xu_check.stats}")
+    for k in ("result_d1", "result_d2", "result_d3", "operand_d1", "operand_d2"):
+        assert fwd[k] >= 8, f"xu forwarding case {k} not covered: {fwd}"
+    assert h.stats["xu_1"] >= 40 and h.stats["xu_2"] >= 40, h.stats
+
+
+@cocotb.test()
+async def xu_operand_hold(dut):
+    """The unit holds req_ready low for 3 cycles every time: operands come from the hold register."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    h = await run_program(dut, xu_hazard_program(rng).assemble(), data_seed=rng.getrandbits(32),
+                          stub_kw={"p_busy": 1.0, "max_req_wait": 3, "l_max": 2})
+    n = h.stats["xu_1"] + h.stats["xu_2"]
+    assert h.xu_check.stats["req_wait"] == 3 * n, (h.xu_check.stats, n)
+
+
+@cocotb.test()
+async def xu_back_to_back(dut):
+    """Latency 1 with no back-pressure: an M instruction costs exactly one bubble."""
+    rng = random.Random(cocotb.RANDOM_SEED)
     a = Asm()
-    init_regs(a, rng, range(1, 30))
-    a.li(DATA_REG, DATA_BASE)
-    a.li(JALR_REG, 0)
-    start = len(a.words)
-
-    def reg() -> int:
-        return rng.choice(POOL) if rng.random() < 0.85 else rng.randint(0, 29)
-
-    targets: set[int] = set()   # every branch/jump target, so none lands inside an AUIPC/JALR pair
-
-    def fwd_target(max_skip: int = 6) -> int:
-        t = a.pc + 4 * rng.randint(1, max_skip)
-        targets.add(t)
-        return t
-
-    while len(a.words) - start < length:
-        k = rng.random()
-        if k < 0.22:
-            a.r(rng.choice(R_OPS), reg(), reg(), reg())
-        elif k < 0.40:
-            a.i(rng.choice(I_OPS), reg(), reg(), rng.randint(-2048, 2047))
-        elif k < 0.44:
-            (a.lui if rng.random() < 0.5 else a.auipc)(reg(), rng.getrandbits(32))
-        elif k < 0.58:
-            name = rng.choice(list(ref.LOAD_OF))
-            size = {"lb": 1, "lbu": 1, "lh": 2, "lhu": 2, "lw": 4}[name]
-            off = rng.randrange(0, 2040, size) + (rng.randint(1, 3) if rng.random() < 0.05 else 0)
-            a.load(name, reg(), DATA_REG, off)
-        elif k < 0.68:
-            name = rng.choice(["sb", "sh", "sw"])
-            size = {"sb": 1, "sh": 2, "sw": 4}[name]
-            off = rng.randrange(0, 2040, size) + (rng.randint(1, 3) if rng.random() < 0.05 else 0)
-            a.store(name, reg(), DATA_REG, off)
-        elif k < 0.82:
-            target = fwd_target() + (2 if rng.random() < 0.04 else 0)
-            a.branch(rng.choice(["beq", "bne", "blt", "bge", "bltu", "bgeu"]), reg(), reg(), target)
-        elif k < 0.86:
-            a.jal(reg(), fwd_target() + (2 if rng.random() < 0.04 else 0))
-        elif k < 0.90:
-            while a.pc + 4 in targets:  # a jump onto the JALR would skip its AUIPC
-                a.nop()
-            auipc_pc = a.pc
-            a.auipc(JALR_REG, 0)
-            # Offset from the AUIPC: 8 or more, so the JALR never jumps to itself.
-            off = 4 * rng.randint(2, 7)
-            targets.add(auipc_pc + off)
-            a.jalr(reg(), JALR_REG, off + rng.choice([0, 0, 0, 1, 2]))
-        elif k < 0.95:
-            a.word(rng.choice(TRAP_WORDS))
-        else:
-            a.word(rng.choice([WFI, FENCE]))
-    # Forward targets past the end land on padding, then the halt.
-    for _ in range(8):
-        a.nop()
+    init_regs(a, rng, range(1, 9))
+    for _ in range(20):
+        a.r("mul", 5, 1, 2)
+        a.r("mul", 6, 5, 5)
+        a.r("divu", 7, 6, 3)
+        a.r("add", 8, 7, 6)
     a.halt()
-    return a.assemble()
+    h = await run_program(dut, a.assemble(), stub_kw={"p_busy": 0.0, "l_max": 1})
+    gaps = [g for g, r in zip(h.gaps, h.retired) if r.xu is not None]
+    assert set(gaps) == {2}, f"gaps of M instructions: {sorted(set(gaps))}"
+
+
+@cocotb.test()
+async def xu_squashed(dut):
+    """An M instruction behind a trap is killed in its issue cycle; behind a taken branch, squashed.
+
+    In skip mode the trap vector is the trapping PC + 4, so each killed M
+    instruction is fetched again and then completes.
+    """
+    rng = random.Random(cocotb.RANDOM_SEED)
+    a = Asm()
+    init_regs(a, rng, range(1, 31))
+    a.li(DATA_REG, DATA_BASE)
+    for op in ("mul", "div"):
+        a.load("lw", 5, DATA_REG, 2)        # misaligned: traps in MEM ...
+        a.r(op, 6, 1, 2)                    # ... while this is in its issue cycle: killed
+        a.r(op, 7, 6, 2)
+        a.word(ECALL)
+        a.r(op, 8, 3, 4)                    # killed
+        a.word(0xFFFF_FFFF)                 # illegal
+        a.r(op, 9, 8, 4)                    # killed
+        a.branch("beq", 0, 0, a.pc + 12)    # taken: the next two are squashed in IF/ID
+        a.r(op, 10, 1, 2)
+        a.r(op, 11, 1, 2)
+        a.r(op, 12, 1, 2)                   # branch target
+        a.jal(0, a.pc + 8)
+        a.r(op, 13, 1, 2)                   # squashed
+        a.r(op, 14, 12, 12)
+    a.halt()
+    h = await run_program(dut, a.assemble())
+    assert h.xu_check.stats["kill"] == 6, h.xu_check.stats
+    names = Counter(r.name for r in h.retired)
+    assert names["mul"] == 6 and names["div"] == 6, names
+    assert not {10, 11, 13} & {r.rd_addr for r in h.retired if r.xu is not None}, \
+        "a squashed M instruction retired"
+
+
+# ---- Random programs -----------------------------------------------------------------------
 
 
 @cocotb.test()
@@ -518,16 +326,26 @@ async def random_programs(dut):
     totals: Counter = Counter()
     dist: Counter = Counter()
     causes: Counter = Counter()
+    xu_fwd: Counter = Counter()
+    port: Counter = Counter()
     for n in range(60):
-        h = await run_program(dut, random_program(rng, 400), data_seed=rng.getrandbits(32))
+        h = await run_program(dut, random_program(rng, 400, p_mul=0.06, p_div=0.04),
+                              data_seed=rng.getrandbits(32),
+                              stub_kw={"l_max": rng.choice([1, 3, 6, 12])})
         totals.update(h.stats)
         dist.update(forwarding_distances(h.retired))
         causes.update(r.cause for r in h.retired if r.trap)
-    dut._log.info(f"gaps: {dict(totals)}; forwarding distances: {dict(dist)}; traps: {dict(causes)}")
-    for kind in ("seq", "taken", "load_use_1", "load_use_2", "trap"):
+        xu_fwd.update(xu_forwarding(h.retired))
+        port.update(h.xu_check.stats)
+    dut._log.info(f"gaps: {dict(totals)}; forwarding distances: {dict(dist)}; "
+                  f"traps: {dict(causes)}; xu forwarding: {dict(xu_fwd)}; port: {dict(port)}")
+    for kind in ("seq", "taken", "load_use_1", "load_use_2", "trap", "xu_wait"):
         assert totals[kind] > 100, f"too few '{kind}' cases: {totals}"
     assert all(dist[d] > 250 for d in (1, 2, 3)), f"forwarding distances: {dist}"
     assert set(causes) >= {0, 2, 3, 4, 6, 11}, f"exception causes: {causes}"
+    assert all(xu_fwd[k] > 50 for k in ("result_d1", "result_d2", "result_d3",
+                                        "operand_d1", "operand_d2")), xu_fwd
+    assert port["kill"] > 10 and port["req_wait"] > 100, port
 
 
 def test_core_pipeline():

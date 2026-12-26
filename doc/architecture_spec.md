@@ -1,6 +1,6 @@
 # System Architecture Specification
 
-**Version:** 0.95 (draft for review; frozen at Gate G2)
+**Version:** 0.96 (draft for review; frozen at Gate G2)
 **Task:** P1.1 of the [execution plan](execution_plan.md), together with [xtrig_isa_spec.md](xtrig_isa_spec.md)
 **Scope:** the RV32IM + Zicsr + Zfinx core, its FPU, the `Xtrig` coprocessor and the rules that keep all three timeable and verifiable
 
@@ -123,6 +123,8 @@ Every multi-cycle unit connects to EX through the same port. **[coprocessor_inte
 
 The rules that matter for the architecture are: one operation in flight; the request is captured into registers and the response is driven from registers, so no combinational path crosses a unit; latency is bounded by a per-configuration `L_MAX`; a kill returns the unit to idle with no response; and the static flag invariants of the unit's ISA hold.
 
+**Integer units (P2.3).** `core_top` composes `core_pipeline` with the units; `xu_router` routes the port to the unit named by the instruction's `xu_unit` and its response back. `mul_unit` multiplies in four 17 × 17 signed `mul_pipe` slices, one DSP each, with a fixed latency L = 3. `div_unit` divides by radix-2 restoring division, one bit per cycle, with a fixed L = 35 (no early-out). With EX occupancy L + 1 (coprocessor_interface.md §5), a multiply costs 3 cycles of stall and a divide 35.
+
 The coprocessor's port is the same `xu` port, exported from the core top level. Inside the core, the multiplier, divider and FPU use it too. **So the core and its formal harness are developed against a stub unit** (`xu_stub`) with a programmable or nondeterministic latency, response data and flags. This decouples P2 from P3 and P4 (plan G2).
 
 ### 5.4 CSRs, `fcsr` and serialisation
@@ -235,6 +237,8 @@ The design target is **100 MHz on an AMD 7-series device (speed grade −1)**. U
 
 First result (P2.2, 2026-12-20): with load data forwarded from WB to EX (a 1-cycle load-use penalty), `core_pipeline` reached 67.8 MHz on ECP5. The critical path ran from the BRAM output through load alignment, the forwarding mux, the ALU carry chain and the result mux, which is deeper than T1 allows. With load data taken off the forwarding path (AD10) it reaches 81–84 MHz over three placement seeds, and CI runs the check from P2.2 on.
 
+P2.3 (2026-12-25): the check moved to `core_top`, so the multiplier and divider are timed with the pipeline. A first version selected the `xu` response in a 2:1 mux after the ALU result and reached only 67–71 MHz: the extra LUT level and its routing sat on the forwarding → adder → `ex_mem` path. The ALU now has one adder shared by ADD, SUB, SLT and SLTU, its sum reaches the output through a single 2:1 mux, and the `xu` response joins the other early results (logic, shifts) ahead of it. `core_top` reaches 80–86 MHz over four seeds (83.8 MHz with seed 1), with 4 of the ECP5's DSP multipliers.
+
 ## 10. Verification architecture
 
 The plan checks at two independent levels: RTL ≡ bit-accurate model, bit for bit, and model vs mpmath in ulp. This section fixes how that is organised and where formal proofs fit.
@@ -340,3 +344,4 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8, AD9 and AD10 on 202
 | 0.93 | 2026-12-19 | §7.1 units updated with the Phase 1 model results: quarter-turn range reduction with a fast path, exponent-scaled CORDIC, polynomial ROM sizes and segment-0 form, `fx_divsqrt` uses, front-end constants and small arguments rounded by `fp_round`; `atan2` small-ratio rule in `fx_divsqrt`; asin/acos method fixed at G1 |
 | 0.94 | 2026-12-20 | §12: AD8 (`Xtrig` decode in the core decoder from P2.1) and AD9 (FENCE.I illegal, no Zifencei) added and confirmed |
 | 0.95 | 2026-12-20 | §5.1 and §12: AD10 (no load-data forwarding, 2-cycle load-use) added and confirmed. §9: first `make timing` results |
+| 0.96 | 2026-12-25 | §5.3: integer units of P2.3 (`core_top`, `xu_router`, multiplier and divider latencies). §9: `make timing` on `core_top`, and the ALU result-mux structure it led to |

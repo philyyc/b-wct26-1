@@ -1,8 +1,10 @@
-"""cocotb tests for the ALU (task P2.1), and their pytest entry point.
+"""cocotb tests for the ALU (tasks P2.1, P2.3), and their pytest entry point.
 
 The ALU is combinational. Each test drives op_i, a_i and b_i, waits for the
 output to settle and compares result_o with rv32_ref.alu(), which computes
-each operation with Python integers.
+each operation with Python integers. ext_sel_i is low, except in
+ext_passthrough, which checks that ext_i is the result whatever op_i and the
+operands are (the xu response path, P2.3).
 
 Random tests are reproducible with COCOTB_RANDOM_SEED (doc/build_system.md).
 """
@@ -19,6 +21,8 @@ import rv32_ref as ref
 
 
 async def check(dut, op: str, a: int, b: int) -> None:
+    dut.ext_sel_i.value = 0
+    dut.ext_i.value = 0
     dut.op_i.value = ref.ALU[op]
     dut.a_i.value = a
     dut.b_i.value = b
@@ -68,6 +72,30 @@ async def compare_near_boundaries(dut):
             for op in ("SLT", "SLTU", "SUB"):
                 await check(dut, op, a, b)
                 await check(dut, op, b, a)
+
+
+@cocotb.test()
+async def ext_passthrough(dut):
+    """With ext_sel_i high, result_o = ext_i for every op, operands and ext value."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    for op in ref.ALU:
+        for _ in range(2000):
+            a, b, ext = (ref.random_word(rng) for _ in range(3))
+            dut.op_i.value = ref.ALU[op]
+            dut.a_i.value = a
+            dut.b_i.value = b
+            dut.ext_i.value = ext
+            dut.ext_sel_i.value = 1
+            await Timer(1, unit="ns")
+            got = int(dut.result_o.value)
+            assert got == ext, f"ext {op} a={a:#010x} b={b:#010x}: got {got:#010x}, expected {ext:#010x}"
+        for a in ref.CORNER_WORDS:            # SLT/SLTU must not override bit 0
+            for ext in (0, 1, 0xFFFF_FFFE, 0xFFFF_FFFF):
+                dut.a_i.value = a
+                dut.b_i.value = a ^ 0x8000_0000
+                dut.ext_i.value = ext
+                await Timer(1, unit="ns")
+                assert int(dut.result_o.value) == ext, f"ext {op} a={a:#010x} ext={ext:#x}"
 
 
 def test_alu():

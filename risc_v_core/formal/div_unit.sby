@@ -1,0 +1,37 @@
+# SymbiYosys job for div_unit (task P2.3). Run with `make formal`.
+#   prove8:  k-induction proof, 8-bit divider: the xu port rules
+#            (xu_port_props, ROLE_UNIT), the exact latency and the result of
+#            every operation for every operand pair
+#   prove32: k-induction proof, 32-bit divider (the core's): the port rules
+#            and the exact latency
+#   cover:   back-pressure, back-to-back requests, a kill during the
+#            iterations, division by zero and overflow are reached (8-bit)
+# Keep [files] in step with ../rtl/sources.f.
+
+[tasks]
+prove8
+prove32
+cover
+
+[options]
+prove8: mode prove
+prove8: depth 14
+prove32: mode prove
+prove32: depth 38
+cover: mode cover
+cover: depth 30
+
+[engines]
+smtbmc yices
+
+[script]
+prove8: read_slang -D FORMAL core_pkg.sv div_unit.sv xu_port_props.sv div_unit_formal.sv --top div_unit_formal -G WIDTH=8 -G CHECK_DATA=1
+cover: read_slang -D FORMAL core_pkg.sv div_unit.sv xu_port_props.sv div_unit_formal.sv --top div_unit_formal -G WIDTH=8 -G CHECK_DATA=1
+prove32: read_slang -D FORMAL core_pkg.sv div_unit.sv xu_port_props.sv div_unit_formal.sv --top div_unit_formal -G WIDTH=32 -G CHECK_DATA=0
+prep -top div_unit_formal
+
+[files]
+../rtl/core_pkg.sv
+../rtl/div_unit.sv
+xu_port_props.sv
+div_unit_formal.sv

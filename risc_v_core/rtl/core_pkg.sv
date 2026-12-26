@@ -1,4 +1,4 @@
-// Types, encodings and constants of the RV32IM + Zicsr core (tasks P2.1, P2.2).
+// Types, encodings and constants of the RV32IM + Zicsr core (tasks P2.1-P2.3).
 //
 // Shared by the decoder, register file, ALU, branch unit and the pipeline
 // (pipeline-register payloads at the end). Where an RISC-V instruction field
@@ -285,7 +285,8 @@ package core_pkg;
   // these payloads (datapath, not reset, loaded only when a valid instruction
   // enters the stage). Every field below is qualified by its valid bit.
   // An instruction with exc.valid set has rd_we, mem_read, mem_write, branch,
-  // jal and jalr cleared, so it causes no effect besides its trap.
+  // jal and jalr cleared, and xu_unit = XU_NONE, so it causes no effect
+  // besides its trap.
 
   // ID -> EX
   typedef struct packed {
@@ -308,6 +309,9 @@ package core_pkg;
     logic       mem_write;
     mem_size_e  mem_size;
     logic       mem_unsigned;
+    xu_unit_e   xu_unit;       // multi-cycle unit on the xu port (P2.3); XU_NONE otherwise
+    xu_op_t     xu_op;
+    rm_t        xu_rm;
     exc_t       exc;
   } id_ex_t;
 

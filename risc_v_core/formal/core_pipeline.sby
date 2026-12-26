@@ -1,9 +1,9 @@
-# SymbiYosys job for core_pipeline (tasks P2.2, P2.3). Run with `make formal`.
+# SymbiYosys job for core_pipeline (tasks P2.2-P2.4). Run with `make formal`.
 #   bmc:   the properties in core_pipeline_formal.sv, from reset, for any
 #          instruction stream and any xu unit behaviour the port rules allow (bounded: pipeline proofs need BMC, as in
 #          riscv-formal)
 #   cover: load-use stall, taken transfer, trap, store, forwarding, M
-#          instructions and a kill are reached within the depth (guards against vacuous proofs)
+#          instructions, a kill and a CSR read right after a CSR write are reached within the depth (guards against vacuous proofs)
 # Keep [files] in step with ../rtl/sources.f.
 
 [tasks]

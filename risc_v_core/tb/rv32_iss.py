@@ -1,4 +1,4 @@
-"""Instruction-set simulator and assembler for the pipeline tests (tasks P2.2, P2.3).
+"""Instruction-set simulator and assembler for the pipeline tests (tasks P2.2-P2.4).
 
 The ISS executes one instruction per `step()` and returns what the core must
 report on RVFI when it retires that instruction. It is written independently
@@ -6,9 +6,15 @@ of the RTL: instructions are recognised by mnemonic through rv32_ref's
 (mask, match) table, and each mnemonic's effect is written out directly.
 
 ISA profile of the pipeline (core_pipeline.sv, id_stage.sv):
-  - RV32IM, with FENCE and WFI as no-ops. M results come from rv32_ref.muldiv.
-  - CSR instructions, MRET and Xtrig raise illegal-instruction until the tasks
-    that add their units (P2.4-P2.6).
+  - RV32IM + Zicsr, with FENCE and WFI as no-ops. M results come from
+    rv32_ref.muldiv.
+  - CSR instructions (P2.4) act on a CSR model: MachineCsrs, the machine-mode
+    CSRs as the privileged spec and the core's documented choices define them
+    (core_top), or PlainCsrs, plain 32-bit registers (core_pipeline, whose CSR
+    port the test harness answers). An access to a CSR that does not exist,
+    or a write to a read-only one, raises illegal-instruction.
+  - MRET and Xtrig raise illegal-instruction until the tasks that add their
+    units (P2.5, P2.6).
   - Exceptions: illegal instruction (mtval = word), ECALL (0), EBREAK (pc),
     instruction-address-misaligned on a taken jump/branch (target),
     load/store-address-misaligned (address). A trapping instruction writes
@@ -35,9 +41,9 @@ EXC_STORE_MISALIGNED = 6
 EXC_ECALL_M = 11
 
 # Classes decoded as illegal until their units exist.
-NOT_YET_SUPPORTED = {
-    "csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci", "mret"} | {
-    f"trig.{n}" for n in ref.XTRIG_OPS.values()}
+NOT_YET_SUPPORTED = {"mret"} | {f"trig.{n}" for n in ref.XTRIG_OPS.values()}
+
+CSR_INSNS = {"csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"}
 
 # Instructions executed on the xu port: name -> (unit, op), as core_pkg encodes them.
 XU_OF = {**{n: (ref.XU["MUL"], i) for i, n in enumerate(ref.MUL_OPS)},
@@ -109,6 +115,8 @@ class Retire:
     redirect: bool = False          # taken branch/jump without an exception
     load_rd: int = 0                # rd of a load that wrote it (load-use source)
     xu: tuple[int, int] | None = None   # (unit, op) for an instruction on the xu port
+    is_csr: bool = False            # a CSR instruction (legal encoding; it serialises)
+    csr_wr: bool = False            # it wrote a CSR
 
     RVFI_FIELDS = ("pc_rdata", "insn", "pc_wdata", "trap", "intr", "rs1_addr", "rs2_addr",
                    "rs1_rdata", "rs2_rdata", "rd_addr", "rd_wdata", "mem_addr", "mem_rmask",
@@ -132,16 +140,154 @@ def reads_for_stall(word: int) -> tuple[set[int], bool]:
     return regs, True
 
 
+# ---- CSRs ------------------------------------------------------------------------------------
+
+# Machine-mode CSR addresses (privileged spec v1.12, Zicsr, Zfinx).
+CSR = {"fflags": 0x001, "frm": 0x002, "fcsr": 0x003, "mstatus": 0x300, "misa": 0x301,
+       "mie": 0x304, "mtvec": 0x305, "mstatush": 0x310, "mcountinhibit": 0x320,
+       "mscratch": 0x340, "mepc": 0x341, "mcause": 0x342, "mtval": 0x343, "mip": 0x344,
+       "mcycle": 0xB00, "minstret": 0xB02, "mcycleh": 0xB80, "minstreth": 0xB82,
+       "cycle": 0xC00, "instret": 0xC02, "cycleh": 0xC80, "instreth": 0xC82,
+       "mvendorid": 0xF11, "marchid": 0xF12, "mimpid": 0xF13, "mhartid": 0xF14,
+       "mconfigptr": 0xF15}
+# Performance counters 3-31 and their event selectors: read-only zero.
+HPM = ({0xB00 + n for n in range(3, 32)} | {0xB80 + n for n in range(3, 32)}
+       | {0x320 + n for n in range(3, 32)} | {0xC00 + n for n in range(3, 32)}
+       | {0xC80 + n for n in range(3, 32)})
+CSR_ADDRS = set(CSR.values()) | HPM
+
+
+def csr_legal(addr: int, write: bool) -> bool:
+    """An access is legal if the CSR exists and, for a write, is not read-only."""
+    return addr in CSR_ADDRS and not (write and addr >> 10 == 0b11)
+
+
+class PlainCsrs:
+    """Every legal CSR as a plain 32-bit register, initially 0.
+
+    The core_pipeline tests answer the pipeline's CSR port with the same model
+    (core_tb.CsrResponder), so they check the pipeline's CSR plumbing (read in
+    EX, write at commit, serialisation) without the CSR file's field rules.
+    """
+
+    def __init__(self) -> None:
+        self.regs: dict[int, int] = {}
+
+    def read(self, addr: int, ex_cycle: int | None) -> int:
+        return self.regs.get(addr, 0)
+
+    def write(self, addr: int, value: int, ex_cycle: int | None) -> None:
+        self.regs[addr] = value & MASK32
+
+    def retire(self, wrote_instret: bool) -> None:
+        pass
+
+
+class MachineCsrs:
+    """The machine-mode CSRs of the core (csr_unit.sv), written from the spec.
+
+    Fields: mstatus MIE/MPIE (MPP reads 11), mie MTIE/MEIE, mtvec BASE (direct
+    mode), mepc[31:2], mscratch, mcause, mtval, fflags/frm/fcsr; misa = RV32IM;
+    mip reads the interrupt lines (0 here); the hpm counters and the ID CSRs
+    read 0. Counters:
+      - mcycle counts clock cycles from reset: it reads `ex_cycle` (the cycle,
+        counted from the first cycle after reset, in which the reading
+        instruction is in EX) plus any offset set by a write. A write at the
+        commit point (the cycle after EX) takes effect from the next cycle.
+      - minstret counts committed instructions; an instruction that writes
+        minstret(h) does not count itself (privileged spec: the write wins).
+    """
+
+    MISA = (1 << 30) | (1 << 8) | (1 << 12)          # RV32, I, M
+
+    def __init__(self) -> None:
+        self.mie = self.mpie = 0                        # mstatus
+        self.mtie = self.meie = 0                       # mie
+        self.mtvec = self.mscratch = self.mepc = self.mcause = self.mtval = 0
+        self.fflags = 0
+        self.frm = 0
+        self.mip = 0
+        self.cycle_base, self.cycle_at = 0, 0           # mcycle = base + (t - at)
+        self.instret = 0
+
+    def mcycle(self, t: int) -> int:
+        return (self.cycle_base + t - self.cycle_at) % (1 << 64)
+
+    def read(self, addr: int, ex_cycle: int | None) -> int:
+        c = CSR
+        if addr == c["fflags"]:
+            return self.fflags
+        if addr == c["frm"]:
+            return self.frm
+        if addr == c["fcsr"]:
+            return self.frm << 5 | self.fflags
+        if addr == c["mstatus"]:
+            return self.mpie << 7 | self.mie << 3 | 0b11 << 11
+        if addr == c["misa"]:
+            return self.MISA
+        if addr == c["mie"]:
+            return self.meie << 11 | self.mtie << 7
+        if addr == c["mip"]:
+            return self.mip
+        if addr in (c["mtvec"], c["mscratch"], c["mepc"], c["mcause"], c["mtval"]):
+            name = next(k for k, v in c.items() if v == addr)
+            return getattr(self, name)
+        if addr in (c["mcycle"], c["cycle"], c["mcycleh"], c["cycleh"]):
+            assert ex_cycle is not None, "reading mcycle needs the cycle of EX"
+            v = self.mcycle(ex_cycle)
+            return v & MASK32 if addr in (c["mcycle"], c["cycle"]) else v >> 32
+        if addr in (c["minstret"], c["instret"]):
+            return self.instret & MASK32
+        if addr in (c["minstreth"], c["instreth"]):
+            return self.instret >> 32
+        return 0
+
+    def write(self, addr: int, value: int, ex_cycle: int | None) -> None:
+        c = CSR
+        value &= MASK32
+        if addr == c["fflags"]:
+            self.fflags = value & 0x1F
+        elif addr == c["frm"]:
+            self.frm = value & 7
+        elif addr == c["fcsr"]:
+            self.fflags, self.frm = value & 0x1F, value >> 5 & 7
+        elif addr == c["mstatus"]:
+            self.mie, self.mpie = value >> 3 & 1, value >> 7 & 1
+        elif addr == c["mie"]:
+            self.mtie, self.meie = value >> 7 & 1, value >> 11 & 1
+        elif addr in (c["mtvec"], c["mepc"]):
+            setattr(self, "mtvec" if addr == c["mtvec"] else "mepc", value & ~3)
+        elif addr in (c["mscratch"], c["mcause"], c["mtval"]):
+            setattr(self, next(k for k, v in c.items() if v == addr), value)
+        elif addr in (c["mcycle"], c["mcycleh"]):
+            assert ex_cycle is not None, "writing mcycle needs the cycle of EX"
+            commit = ex_cycle + 1
+            cur = self.mcycle(commit)
+            new = (cur & ~MASK32 | value) if addr == c["mcycle"] else (cur & MASK32 | value << 32)
+            self.cycle_base, self.cycle_at = new, commit + 1
+        elif addr == c["minstret"]:
+            self.instret = self.instret & ~MASK32 | value
+        elif addr == c["minstreth"]:
+            self.instret = self.instret & MASK32 | value << 32
+
+    def retire(self, wrote_instret: bool) -> None:
+        if not wrote_instret:
+            self.instret = (self.instret + 1) % (1 << 64)
+
+
 # ---- ISS -------------------------------------------------------------------------------------
 
 
 class Rv32Iss:
-    def __init__(self, mem: Memory, pc: int, trap_vector: Callable[[int], int]) -> None:
+    def __init__(self, mem: Memory, pc: int, trap_vector: Callable[[int], int],
+                 csrs: PlainCsrs | MachineCsrs | None = None) -> None:
         self.mem = mem
         self.pc = pc
         self.regs = [0] * 32
         self.trap_vector = trap_vector
         self.in_handler = False
+        self.csrs = csrs if csrs is not None else MachineCsrs()
+        self.ex_cycle: int | None = None    # cycle the next instruction is in EX (counters)
 
     def _x(self, r: int) -> int:
         return 0 if r == 0 else self.regs[r]
@@ -155,11 +301,17 @@ class Rv32Iss:
         r.pc_wdata = self.trap_vector(r.pc_rdata) & MASK32
         return r
 
-    def step(self) -> Retire:
+    def step(self, ex_cycle: int | None = None) -> Retire:
+        """Execute one instruction. `ex_cycle` is the cycle it spent in EX (needed
+        only by a CSR instruction that reads or writes mcycle)."""
+        self.ex_cycle = ex_cycle
         pc = self.pc
         word = self.mem.read(pc)
         r = Retire(pc_rdata=pc, insn=word, intr=int(self.in_handler))
         r = self._execute(r, word)
+        if not r.trap:
+            self.csrs.retire(r.csr_wr and ((word >> 20) & 0xFFF) in (CSR["minstret"],
+                                                                     CSR["minstreth"]))
         self.in_handler = bool(r.trap)
         if r.rd_addr:
             self.regs[r.rd_addr] = r.rd_wdata
@@ -173,6 +325,7 @@ class Rv32Iss:
             return self._trap(r, EXC_ILLEGAL_INSN, word)
         name = insn.name
         r.name = name
+        r.is_csr = name in CSR_INSNS
         if name == "ecall":
             return self._trap(r, EXC_ECALL_M, 0)
         if name == "ebreak":
@@ -182,6 +335,8 @@ class Rv32Iss:
         rs1 = (word >> 15) & 31
         rs2 = (word >> 20) & 31
         f = ref.decode(word)
+        if r.is_csr and not csr_legal(word >> 20, f["csr_write"] == 1):
+            return self._trap(r, EXC_ILLEGAL_INSN, word)     # raised in ID: reads nothing
         if f["rs1_used"]:
             r.rs1_addr, r.rs1_rdata = rs1, self._x(rs1)
         if f["rs2_used"]:
@@ -239,6 +394,16 @@ class Rv32Iss:
         elif name in XU_OF:
             r.xu = XU_OF[name]
             result = ref.muldiv(name, a, b)
+        elif name in CSR_INSNS:
+            addr = word >> 20
+            src = rs1 if name.endswith("i") else a
+            write = f["csr_write"] == 1
+            old = self.csrs.read(addr, self.ex_cycle)
+            result = old
+            if write:
+                new = {"w": src, "s": old | src, "c": old & ~src & MASK32}[name[4]]
+                self.csrs.write(addr, new, self.ex_cycle)
+                r.csr_wr = True
         elif name in ("fence", "wfi"):
             pass
         else:
@@ -329,6 +494,13 @@ class Asm:
     def store(self, name: str, rs2: int, rs1: int, imm: int) -> None:
         f3 = {"sb": 0, "sh": 1, "sw": 2}[name]
         self.word(ref.enc_s(0x23, f3, rs1, rs2, imm))
+
+    # Zicsr
+    def csr(self, name: str, rd: int, csr, src: int) -> None:
+        """CSR instruction; `csr` is an address or a name in CSR, `src` is rs1 or uimm."""
+        f3 = {"csrrw": 1, "csrrs": 2, "csrrc": 3, "csrrwi": 5, "csrrsi": 6, "csrrci": 7}[name]
+        addr = CSR[csr] if isinstance(csr, str) else csr
+        self.word(ref.enc_i(0x73, rd, f3, src, addr))
 
     # Control transfer
     def branch(self, name: str, rs1: int, rs2: int, target) -> None:

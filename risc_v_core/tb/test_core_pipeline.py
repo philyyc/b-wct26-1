@@ -1,9 +1,11 @@
-"""cocotb tests for the 5-stage pipeline core_pipeline (tasks P2.2, P2.3), and their pytest entry point.
+"""cocotb tests for the 5-stage pipeline core_pipeline (tasks P2.2-P2.4), and their pytest entry point.
 
-The pipeline is tested on its own, with no CSR unit, trap unit or real
-multi-cycle unit: core_tb.Harness models the memories and the trap unit, and
-an xu_port.XuStub answers the xu port with random request back-pressure and
-random latency (1 to 6 cycles by default), computing M results in Python.
+The pipeline is tested on its own, with no CSR file, trap unit or real
+multi-cycle unit: core_tb.Harness models the memories and the trap unit, a
+CsrResponder answers the CSR port with plain registers, and an xu_port.XuStub
+answers the xu port with random request back-pressure and random latency (1
+to 6 cycles by default), computing M results in Python with random exception
+flags.
 Every retirement is checked in lock-step with the ISS, every cycle of the xu
 port against the protocol rules, and every retirement gap exactly
 (core_tb.py lists the checks).
@@ -12,7 +14,10 @@ Directed tests cover forwarding, load-use, branches, traps, the trap vector,
 and the xu port (P2.3): issue with forwarded operands, the operand hold while
 the unit back-pressures, the result forwarded to every kind of consumer, an
 xu instruction killed in its issue cycle by an older trap, and squashed by a
-taken branch. Random programs mix every instruction class, M included.
+taken branch. CSR instructions (P2.4): serialisation, write operands and
+read results through forwarding, a write squashed by a branch, an illegal
+access, and the exception flags each commit reports. Random programs mix every
+instruction class, M and CSR included.
 
 Random tests are reproducible with COCOTB_RANDOM_SEED (doc/build_system.md).
 """
@@ -25,8 +30,9 @@ from pathlib import Path
 
 import cocotb
 
-from core_tb import (DATA_BASE, DATA_REG, TRAP_HANDLER, forwarding_distances, init_regs,
-                     random_program, run_program, xu_forwarding, xu_hazard_program, zero_regs)
+from core_tb import (DATA_BASE, DATA_REG, TRAP_HANDLER, csr_hazard_program, forwarding_distances,
+                     init_regs, random_program, run_program, xu_forwarding, xu_hazard_program,
+                     zero_regs)
 from rv32_iss import EBREAK, ECALL, FENCE, MRET, WFI, Asm
 
 
@@ -316,6 +322,16 @@ async def xu_squashed(dut):
         "a squashed M instruction retired"
 
 
+@cocotb.test()
+async def csr_plumbing(dut):
+    """CSR reads in EX and writes at commit, serialised, with forwarding both ways."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    h = await run_program(dut, csr_hazard_program(rng, ("mscratch", "mepc", "fcsr"))
+                          .assemble(), data_seed=rng.getrandbits(32))
+    assert h.stats["after_csr_write_all"] >= 30 and h.stats["seq+csr"] >= 10, h.stats
+    assert any(r.trap and r.is_csr for r in h.retired), "no illegal CSR access"
+
+
 # ---- Random programs -----------------------------------------------------------------------
 
 
@@ -329,7 +345,7 @@ async def random_programs(dut):
     xu_fwd: Counter = Counter()
     port: Counter = Counter()
     for n in range(60):
-        h = await run_program(dut, random_program(rng, 400, p_mul=0.06, p_div=0.04),
+        h = await run_program(dut, random_program(rng, 400, p_mul=0.06, p_div=0.04, p_csr=0.04),
                               data_seed=rng.getrandbits(32),
                               stub_kw={"l_max": rng.choice([1, 3, 6, 12])})
         totals.update(h.stats)
@@ -339,7 +355,8 @@ async def random_programs(dut):
         port.update(h.xu_check.stats)
     dut._log.info(f"gaps: {dict(totals)}; forwarding distances: {dict(dist)}; "
                   f"traps: {dict(causes)}; xu forwarding: {dict(xu_fwd)}; port: {dict(port)}")
-    for kind in ("seq", "taken", "load_use_1", "load_use_2", "trap", "xu_wait"):
+    for kind in ("seq_all", "taken_all", "load_use_1_all", "load_use_2_all", "trap_all", "xu_wait",
+                 "after_csr_write_all", "seq+csr"):
         assert totals[kind] > 100, f"too few '{kind}' cases: {totals}"
     assert all(dist[d] > 250 for d in (1, 2, 3)), f"forwarding distances: {dist}"
     assert set(causes) >= {0, 2, 3, 4, 6, 11}, f"exception causes: {causes}"

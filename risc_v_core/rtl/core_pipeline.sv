@@ -1,4 +1,4 @@
-// Five-stage in-order RV32IM pipeline (tasks P2.2, P2.3; architecture spec §5.1).
+// Five-stage in-order RV32IM + Zicsr pipeline (tasks P2.2-P2.4; architecture spec §5.1).
 //
 //   IF   if_stage     fetch PC, next-PC select; synchronous instruction memory
 //   ID   id_stage     decode, register-file read, exceptions found in ID,
@@ -7,12 +7,12 @@
 //        xu_issue     issue on the xu port, EX hold, operand hold, kill
 //   MEM  mem_stage    data-memory request, misaligned access, commit point
 //   WB   wb_stage     load data, register-file write
-//   hazard_unit       load-use stall, EX hold, branch flush, trap flush,
-//                     next-PC select
+//   hazard_unit       load-use stall, EX hold, CSR serialisation, branch
+//                     flush, trap flush, next-PC select
 //   core_rvfi         RVFI retirement port (only with RISCV_FORMAL)
 //
 // This module is the pipeline on its own: it can be simulated and proved
-// without the CSR unit, the trap unit or the multi-cycle units, which attach
+// without the CSR file, the trap unit or the multi-cycle units, which attach
 // through the ports below (core_top) and through hazard_unit. It holds the
 // pipeline registers; the stage modules are combinational.
 //
@@ -31,6 +31,9 @@
 //     of cycles req_ready_i is low after the request is raised and L the
 //     unit's latency; that is W + L bubbles. Its result forwards like an ALU
 //     result.
+//   - CSR instruction: one bubble when an instruction is right ahead of it in
+//     EX (it waits for EX to empty); a CSR write adds two bubbles before the
+//     next instruction (which waits in ID until the write has committed).
 //
 // Memory ports (BRAM, no wait states, plan A2):
 //   imem  read: rdata is the word at the address of the last cycle with
@@ -50,7 +53,15 @@
 // bus shared by every unit, with xu_unit_o naming the unit of the instruction
 // in EX. core_top routes the request and the response (xu_router).
 //
-// Instructions whose units come in later tasks (CSR, MRET, Xtrig) raise an
+// CSR port (P2.4; csr_unit in core_top): the CSR instruction in EX reads
+// csr_addr_o and receives csr_rdata_i in the same cycle; it is the oldest
+// instruction not yet committed (hazard_unit), so the value is current. At the
+// commit point, commit_o marks an instruction committing without a trap (for
+// minstret), with its CSR write (csr_we_o, csr_waddr_o, csr_wdata_o: the new
+// value) and its exception flags (fflags_o). frm_i is fcsr.frm, for the
+// decoder.
+//
+// Instructions whose units come in later tasks (MRET, Xtrig) raise an
 // illegal-instruction exception for now (id_stage).
 //
 // Parameters:
@@ -86,6 +97,16 @@ module core_pipeline
   output word_t       trap_tval_o,
   input  word_t       trap_vector_i,
 
+  // CSR port (csr_unit)
+  output csr_addr_t   csr_addr_o,
+  input  word_t       csr_rdata_i,
+  output logic        commit_o,
+  output logic        csr_we_o,
+  output csr_addr_t   csr_waddr_o,
+  output word_t       csr_wdata_o,
+  output logic [4:0]  fflags_o,
+  input  rm_t         frm_i,
+
   // xu port (core side)
   output xu_unit_e    xu_unit_o,
   output logic        xu_req_valid_o,
@@ -97,6 +118,7 @@ module core_pipeline
   input  logic        xu_rsp_valid_i,
   output logic        xu_rsp_ready_o,
   input  word_t       xu_rsp_data_i,
+  input  logic [4:0]  xu_rsp_flags_i,
   output logic        xu_kill_o
 
 `ifdef RISCV_FORMAL
@@ -178,6 +200,7 @@ module core_pipeline
   word_t     id_rs2_val;
   logic      id_rs1_used;
   logic      id_rs2_used;
+  logic      id_csr;
   id_ex_t    id_ex_d;
   logic      ex_we;
   logic      mem_fwd_we;
@@ -196,6 +219,7 @@ module core_pipeline
   id_stage u_id_stage (
     .pc_i       (if_id_pc_q),
     .inst_i     (imem_rdata_i),
+    .frm_i      (frm_i),
     .rs1_o      (id_rs1),
     .rs2_o      (id_rs2),
     .rs1_val_i  (id_rs1_val),
@@ -206,6 +230,7 @@ module core_pipeline
     .mem_rd_i   (ex_mem_q.rd),
     .rs1_used_o (id_rs1_used),
     .rs2_used_o (id_rs2_used),
+    .csr_o      (id_csr),
     .id_ex_o    (id_ex_d)
   );
 
@@ -230,10 +255,14 @@ module core_pipeline
     .rd_data_i  (wb_wdata)
   );
 
-  // ID/EX
+  // ID/EX. The payload loads whenever ID moves on, even when the instruction
+  // is squashed (its valid bit is then cleared): the flush, which comes from
+  // the branch compare in EX, stays off the payload's wide load enable.
   logic   id_ex_load;
+  logic   id_ex_payload_load;
 
-  assign id_ex_load = if_id_valid_q && !stall_front && !flush_front;
+  assign id_ex_load         = if_id_valid_q && !stall_front && !flush_front;
+  assign id_ex_payload_load = if_id_valid_q && !stall_front;
 
   // While EX is held, its instruction stays; otherwise the next one (or a
   // bubble) enters. hold_ex is never set together with a flush of EX.
@@ -246,7 +275,7 @@ module core_pipeline
   end
 
   always_ff @(posedge clk_i) begin
-    if (id_ex_load) id_ex_q <= id_ex_d;
+    if (id_ex_payload_load) id_ex_q <= id_ex_d;
   end
 
   // ---- EX -------------------------------------------------------------------------------
@@ -261,7 +290,9 @@ module core_pipeline
     .id_ex_i    (id_ex_q),
     .mem_fwd_i  (ex_mem_q.result),
     .wb_fwd_i   (mem_wb_q.result),
-    .xu_rsp_data_i (xu_rsp_data_i),
+    .xu_rsp_data_i  (xu_rsp_data_i),
+    .xu_rsp_flags_i (xu_rsp_flags_i),
+    .csr_rdata_i    (csr_rdata_i),
     .rs1_o      (ex_rs1),
     .rs2_o      (ex_rs2),
     .redirect_o (ex_redirect),
@@ -292,6 +323,8 @@ module core_pipeline
     .rsp_ready_o (xu_rsp_ready_o),
     .kill_o      (xu_kill_o)
   );
+
+  assign csr_addr_o = id_ex_q.csr_addr;
 
   // EX/MEM: an instruction leaves EX unless it is squashed or held.
   logic ex_mem_load;
@@ -327,6 +360,11 @@ module core_pipeline
     .trap_cause_o (trap_cause_o),
     .trap_pc_o    (trap_pc_o),
     .trap_tval_o  (trap_tval_o),
+    .commit_o     (commit_o),
+    .csr_we_o     (csr_we_o),
+    .csr_waddr_o  (csr_waddr_o),
+    .csr_wdata_o  (csr_wdata_o),
+    .fflags_o     (fflags_o),
     .mem_wb_o     (mem_wb_d)
   );
 
@@ -368,17 +406,20 @@ module core_pipeline
     .id_rs2_i       (id_rs2),
     .id_rs1_used_i  (id_rs1_used),
     .id_rs2_used_i  (id_rs2_used),
+    .id_csr_i       (id_csr),
     .ex_valid_i     (id_ex_valid_q),
     .ex_mem_read_i  (id_ex_q.mem_read),
     .ex_rd_we_i     (id_ex_q.rd_we),
     .ex_rd_i        (id_ex_q.rd),
     .ex_redirect_i  (ex_redirect),
     .ex_xu_wait_i   (ex_xu_wait),
+    .ex_csr_we_i    (id_ex_q.csr_write),
     .mem_valid_i    (ex_mem_valid_q),
     .mem_mem_read_i (ex_mem_q.mem_read),
     .mem_rd_we_i    (ex_mem_q.rd_we),
     .mem_rd_i       (ex_mem_q.rd),
     .mem_trap_i     (mem_trap),
+    .mem_csr_we_i   (ex_mem_q.csr_we),
     .pc_sel_o       (pc_sel),
     .stall_front_o  (stall_front),
     .hold_ex_o      (hold_ex),

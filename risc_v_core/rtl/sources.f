@@ -20,4 +20,5 @@ rtl/core_pipeline.sv
 rtl/mul_unit.sv
 rtl/div_unit.sv
 rtl/xu_router.sv
+rtl/csr_unit.sv
 rtl/core_top.sv

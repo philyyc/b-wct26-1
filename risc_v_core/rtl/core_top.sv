@@ -1,4 +1,4 @@
-// Top level of the RV32IM core (task P2.3; architecture spec §5).
+// Top level of the RV32IM + Zicsr core (tasks P2.3, P2.4; architecture spec §5).
 //
 // Composes the 5-stage pipeline with the units around it:
 //   core_pipeline  the pipeline (fetch, decode, forwarding, hazards, EX hold,
@@ -7,8 +7,9 @@
 //                  instruction in EX
 //   mul_unit       MUL, MULH, MULHSU, MULHU: latency 3
 //   div_unit       DIV, DIVU, REM, REMU: latency 35
+//   csr_unit       the CSR file (P2.4): machine-mode CSRs, counters, fcsr
 //
-// Later tasks add the CSR unit (P2.4), the trap unit (P2.5), the exported
+// Later tasks add the trap unit (P2.5), the exported
 // coprocessor port (P2.6) and the FPU (Phase 3). Until the trap unit exists,
 // the pipeline's trap port is a port of this module (core_pipeline.sv
 // describes it), as are the memory ports.
@@ -107,6 +108,17 @@ module core_top
   word_t      div_rsp_data;
   logic [4:0] div_rsp_flags;
 
+  // ---- CSR port ----------------------------------------------------------------------
+
+  csr_addr_t  csr_addr;
+  word_t      csr_rdata;
+  logic       commit;
+  logic       csr_we;
+  csr_addr_t  csr_waddr;
+  word_t      csr_wdata;
+  logic [4:0] commit_fflags;
+  rm_t        frm;
+
   // ---- Pipeline -----------------------------------------------------------------------
 
   core_pipeline #(
@@ -128,6 +140,14 @@ module core_top
     .trap_pc_o        (trap_pc_o),
     .trap_tval_o      (trap_tval_o),
     .trap_vector_i    (trap_vector_i),
+    .csr_addr_o       (csr_addr),
+    .csr_rdata_i      (csr_rdata),
+    .commit_o         (commit),
+    .csr_we_o         (csr_we),
+    .csr_waddr_o      (csr_waddr),
+    .csr_wdata_o      (csr_wdata),
+    .fflags_o         (commit_fflags),
+    .frm_i            (frm),
     .xu_unit_o        (xu_unit),
     .xu_req_valid_o   (xu_req_valid),
     .xu_req_ready_i   (xu_req_ready),
@@ -138,6 +158,7 @@ module core_top
     .xu_rsp_valid_i   (xu_rsp_valid),
     .xu_rsp_ready_o   (xu_rsp_ready),
     .xu_rsp_data_i    (xu_rsp_data),
+    .xu_rsp_flags_i   (xu_rsp_flags),
     .xu_kill_o        (xu_kill)
 `ifdef RISCV_FORMAL
     ,
@@ -163,6 +184,21 @@ module core_top
     .rvfi_mem_rdata_o (rvfi_mem_rdata_o),
     .rvfi_mem_wdata_o (rvfi_mem_wdata_o)
 `endif
+  );
+
+  // ---- CSR file -----------------------------------------------------------------------
+
+  csr_unit u_csr_unit (
+    .clk_i     (clk_i),
+    .rst_i     (rst_i),
+    .rd_addr_i (csr_addr),
+    .rd_data_o (csr_rdata),
+    .we_i      (csr_we),
+    .waddr_i   (csr_waddr),
+    .wdata_i   (csr_wdata),
+    .retire_i  (commit),
+    .fflags_i  (commit_fflags),
+    .frm_o     (frm)
   );
 
   // ---- Units --------------------------------------------------------------------------
@@ -219,10 +255,9 @@ module core_top
     .kill_i      (xu_kill)
   );
 
-  // The rounding mode is for the FPU and Xtrig, and fflags accrual arrives
-  // with fcsr (P2.4); the integer units return no flags.
+  // The rounding mode is for the FPU and Xtrig (P2.6, Phase 3).
   logic unused_xu;
-  assign unused_xu = ^{xu_req_rm, xu_rsp_flags};
+  assign unused_xu = ^xu_req_rm;
 
 endmodule
 

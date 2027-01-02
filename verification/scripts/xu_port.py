@@ -123,6 +123,9 @@ class XuProtocolChecker:
         check_c9:    check C9 on the operand bus (core side): req_a/req_b change
                      only in a cycle where req_valid or kill is high.
         op_ok:       predicate on req_op for C4 (None: any value).
+        per_unit:    core side, several units behind one port: unit (the
+                     sample's `unit`) -> (op_ok, int_unit), used in place of
+                     op_ok and int_unit for that unit's requests and responses.
     """
 
     l_max: int
@@ -131,6 +134,7 @@ class XuProtocolChecker:
     int_unit: bool = False
     check_c9: bool = False
     op_ok: Callable[[int], bool] | None = None
+    per_unit: dict | None = None
     name: str = "xu"
 
     prev: XuSample | None = None
@@ -141,6 +145,12 @@ class XuProtocolChecker:
     stats: dict = field(default_factory=lambda: {"req": 0, "rsp": 0, "kill": 0,
                                                  "kill_in_flight": 0, "req_wait": 0,
                                                  "rsp_wait": 0})
+
+    def rules(self, unit: int) -> tuple[Callable[[int], bool] | None, bool]:
+        """(op_ok, int_unit) for a request to or response from `unit`."""
+        if self.per_unit is None:
+            return self.op_ok, self.int_unit
+        return self.per_unit.get(unit, (lambda op: False, True))
 
     def fail(self, rule: str, msg: str) -> None:
         raise XuProtocolError(f"{self.name} cycle {self.cycle}: rule {rule}: {msg}")
@@ -172,7 +182,8 @@ class XuProtocolChecker:
                 self.fail("C3", "req_valid raised while an operation is outstanding")
             if not 0 <= s.req_rm <= 4:
                 self.fail("C4", f"req_rm = {s.req_rm}")
-            if self.op_ok is not None and not self.op_ok(s.req_op):
+            op_ok, _ = self.rules(s.unit)
+            if op_ok is not None and not op_ok(s.req_op):
                 self.fail("C4", f"req_op = {s.req_op} is not an operation of this unit")
         if p is not None and not p.rst and p.req_valid and not p.req_ready and not p.kill \
                 and not s.kill:
@@ -193,7 +204,8 @@ class XuProtocolChecker:
         if s.rsp_valid:
             if not self.outstanding:
                 self.fail("X3/X5", "rsp_valid with no operation outstanding")
-            if self.int_unit and s.rsp_flags != 0:
+            _, int_unit = self.rules(s.unit)
+            if int_unit and s.rsp_flags != 0:
                 self.fail("X8", f"integer unit returned flags {s.rsp_flags:#x}")
         if p is not None and not p.rst and p.rsp_valid and not p.rsp_ready and not p.kill \
                 and not s.kill:

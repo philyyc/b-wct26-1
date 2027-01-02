@@ -1,4 +1,4 @@
-"""Instruction-set simulator and assembler for the pipeline tests (tasks P2.2-P2.5).
+"""Instruction-set simulator and assembler for the pipeline tests (tasks P2.2-P2.6).
 
 The ISS executes one instruction per `step()` and returns what the core must
 report on RVFI when it retires that instruction. It is written independently
@@ -6,14 +6,19 @@ of the RTL: instructions are recognised by mnemonic through rv32_ref's
 (mask, match) table, and each mnemonic's effect is written out directly.
 
 ISA profile of the pipeline (core_pipeline.sv, id_stage.sv):
-  - RV32IM + Zicsr, with FENCE and WFI as no-ops. M results come from
-    rv32_ref.muldiv.
+  - RV32IM + Zicsr + Xtrig, with FENCE and WFI as no-ops. M results come
+    from rv32_ref.muldiv.
   - CSR instructions (P2.4) act on a CSR model: MachineCsrs, the machine-mode
     CSRs as the privileged spec and the core's documented choices define them
     (core_top), or PlainCsrs, plain 32-bit registers (core_pipeline, whose CSR
     port the test harness answers). An access to a CSR that does not exist,
     or a write to a read-only one, raises illegal-instruction.
-  - Xtrig raises illegal-instruction until P2.6 adds its port.
+  - Xtrig (P2.6): legality as rv32_ref.decode defines it (ISA rules I1-I5,
+    for the core's XTRIG_OP_MASK and the current frm), DYN resolved from frm.
+    The result is the stub coprocessor's (xu_stub_result, the function of
+    rtl/xu_stub.sv), not a trigonometric value: the core tests check the
+    port, not the arithmetic. Its exception flags accrue into fflags when
+    it retires.
   - Exceptions: illegal instruction (mtval = word), ECALL (0), EBREAK (pc),
     instruction-address-misaligned on a taken jump/branch (target),
     load/store-address-misaligned (address). A trapping instruction writes
@@ -52,14 +57,21 @@ EXC_LOAD_MISALIGNED = 4
 EXC_STORE_MISALIGNED = 6
 EXC_ECALL_M = 11
 
-# Classes decoded as illegal until their units exist.
-NOT_YET_SUPPORTED = {f"trig.{n}" for n in ref.XTRIG_OPS.values()}
-
 CSR_INSNS = {"csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"}
 
 # Instructions executed on the xu port: name -> (unit, op), as core_pkg encodes them.
 XU_OF = {**{n: (ref.XU["MUL"], i) for i, n in enumerate(ref.MUL_OPS)},
-         **{n: (ref.XU["DIV"], i) for i, n in enumerate(ref.DIV_OPS)}}
+         **{n: (ref.XU["DIV"], i) for i, n in enumerate(ref.DIV_OPS)},
+         **{f"trig.{n}": (ref.XU["XTRIG"], op) for op, n in ref.XTRIG_OPS.items()}}
+
+
+def xu_stub_result(op: int, rm: int, a: int, b: int) -> tuple[int, int]:
+    """(rsp_data, rsp_flags) of the stub coprocessor rtl/xu_stub.sv."""
+    k = op + 1
+    rot = ((a << k) | (a >> (32 - k))) & MASK32
+    data = (rot + b + rm) & MASK32
+    flags = (a ^ (b >> 5) ^ (op << 2 | rm & 3)) & 0x1F
+    return data, flags
 
 LOADS = {"lb": (1, True), "lh": (2, True), "lw": (4, False), "lbu": (1, False), "lhu": (2, False)}
 STORES = {"sb": 1, "sh": 2, "sw": 4}
@@ -127,6 +139,8 @@ class Retire:
     redirect: bool = False          # taken branch/jump without an exception
     load_rd: int = 0                # rd of a load that wrote it (load-use source)
     xu: tuple[int, int] | None = None   # (unit, op) for an instruction on the xu port
+    xu_rm: int = 0                  # its rounding mode on the port (resolved; 0 for M)
+    flags: int = 0                  # exception flags it accrues into fflags
     is_csr: bool = False            # a CSR instruction (legal encoding; it serialises)
     csr_wr: bool = False            # it wrote a CSR
     mret: bool = False              # MRET (redirects at the commit point, like a trap)
@@ -195,6 +209,13 @@ class PlainCsrs:
     def retire(self, wrote_instret: bool) -> None:
         pass
 
+    def frm(self) -> int:
+        """The rounding mode the decoder sees (core_pipeline's frm_i)."""
+        return self.regs.get(CSR["frm"], 0) & 7
+
+    def accrue(self, flags: int) -> None:
+        pass                                  # the test checks the commit port's fflags
+
     def trap(self, cause: int, pc: int, tval: int) -> None:
         pass                                  # the test plays the trap unit
 
@@ -209,7 +230,8 @@ class MachineCsrs:
     """The machine-mode CSRs of the core (csr_unit.sv), written from the spec.
 
     Fields: mstatus MIE/MPIE (MPP reads 11), mie MTIE/MEIE, mtvec BASE (direct
-    mode), mepc[31:2], mscratch, mcause, mtval, fflags/frm/fcsr; misa = RV32IM;
+    mode), mepc[31:2], mscratch, mcause, mtval, fflags/frm/fcsr (an Xtrig
+    instruction's flags accrue into fflags); misa = RV32IM, plus X with Xtrig;
     mip reads the interrupt lines as the core saw them in the reading
     instruction's EX cycle (`mip_at(cycle)`, from the test); the hpm counters
     and the ID CSRs read 0. Trap entry and MRET as the privileged spec
@@ -223,14 +245,17 @@ class MachineCsrs:
     """
 
     MISA = (1 << 30) | (1 << 8) | (1 << 12)          # RV32, I, M
+    MISA_X = 1 << 23                                  # non-standard extension (Xtrig)
 
-    def __init__(self, mtvec: int = 0, mip_at: Callable[[int], int] | None = None) -> None:
+    def __init__(self, mtvec: int = 0, mip_at: Callable[[int], int] | None = None,
+                 xtrig: bool = True) -> None:
+        self.misa = self.MISA | (self.MISA_X if xtrig else 0)
         self.mie = self.mpie = 0                        # mstatus
         self.mtie = self.meie = 0                       # mie
         self.mtvec = mtvec                              # reset value (core_top MTVEC_RESET)
         self.mscratch = self.mepc = self.mcause = self.mtval = 0
         self.fflags = 0
-        self.frm = 0
+        self._frm = 0
         self.mip_at = mip_at or (lambda t: 0)
         self.cycle_base, self.cycle_at = 0, 0           # mcycle = base + (t - at)
         self.instret = 0
@@ -243,13 +268,13 @@ class MachineCsrs:
         if addr == c["fflags"]:
             return self.fflags
         if addr == c["frm"]:
-            return self.frm
+            return self._frm
         if addr == c["fcsr"]:
-            return self.frm << 5 | self.fflags
+            return self._frm << 5 | self.fflags
         if addr == c["mstatus"]:
             return self.mpie << 7 | self.mie << 3 | 0b11 << 11
         if addr == c["misa"]:
-            return self.MISA
+            return self.misa
         if addr == c["mie"]:
             return self.meie << 11 | self.mtie << 7
         if addr == c["mip"]:
@@ -274,9 +299,9 @@ class MachineCsrs:
         if addr == c["fflags"]:
             self.fflags = value & 0x1F
         elif addr == c["frm"]:
-            self.frm = value & 7
+            self._frm = value & 7
         elif addr == c["fcsr"]:
-            self.fflags, self.frm = value & 0x1F, value >> 5 & 7
+            self.fflags, self._frm = value & 0x1F, value >> 5 & 7
         elif addr == c["mstatus"]:
             self.mie, self.mpie = value >> 3 & 1, value >> 7 & 1
         elif addr == c["mie"]:
@@ -299,6 +324,12 @@ class MachineCsrs:
     def retire(self, wrote_instret: bool) -> None:
         if not wrote_instret:
             self.instret = (self.instret + 1) % (1 << 64)
+
+    def frm(self) -> int:
+        return self._frm
+
+    def accrue(self, flags: int) -> None:
+        self.fflags |= flags
 
     def trap(self, cause: int, pc: int, tval: int) -> None:
         self.mepc, self.mcause, self.mtval = pc & ~3 & MASK32, cause, tval & MASK32
@@ -327,7 +358,9 @@ class MachineCsrs:
 
 class Rv32Iss:
     def __init__(self, mem: Memory, pc: int, trap_vector: Callable[[int], int] | None,
-                 csrs: PlainCsrs | MachineCsrs | None = None) -> None:
+                 csrs: PlainCsrs | MachineCsrs | None = None,
+                 xtrig_mask: int = ref.XTRIG_MASK_ALL) -> None:
+        self.xtrig_mask = xtrig_mask
         self.mem = mem
         self.pc = pc
         self.regs = [0] * 32
@@ -381,7 +414,7 @@ class Rv32Iss:
     def _execute(self, r: Retire, word: int) -> Retire:
         pc = r.pc_rdata
         insn = ref.lookup(word)
-        if insn is None or insn.name in NOT_YET_SUPPORTED:
+        if insn is None:
             return self._trap(r, EXC_ILLEGAL_INSN, word)
         name = insn.name
         r.name = name
@@ -394,7 +427,9 @@ class Rv32Iss:
         rd = (word >> 7) & 31
         rs1 = (word >> 15) & 31
         rs2 = (word >> 20) & 31
-        f = ref.decode(word)
+        f = ref.decode(word, self.csrs.frm(), self.xtrig_mask)
+        if f["illegal"]:                                     # Xtrig rules I1-I5
+            return self._trap(r, EXC_ILLEGAL_INSN, word)
         if r.is_csr and not csr_legal(word >> 20, f["csr_write"] == 1):
             return self._trap(r, EXC_ILLEGAL_INSN, word)     # raised in ID: reads nothing
         if f["rs1_used"]:
@@ -451,6 +486,10 @@ class Rv32Iss:
             op = ref.ALU_OF[name]
             operand_b = imm_i if f["op_b_sel"] == ref.OPB["IMM"] else b
             result = ref.alu(op, a, operand_b)
+        elif name in XU_OF and name.startswith("trig."):
+            r.xu, r.xu_rm = XU_OF[name], f["xu_rm"]
+            result, r.flags = xu_stub_result(r.xu[1], r.xu_rm, a, b)
+            self.csrs.accrue(r.flags)
         elif name in XU_OF:
             r.xu = XU_OF[name]
             result = ref.muldiv(name, a, b)
@@ -574,6 +613,12 @@ class Asm:
 
     def jalr(self, rd: int, rs1: int, imm: int) -> None:
         self.word(ref.enc_i(0x67, rd, 0, rs1, imm))
+
+    def xtrig(self, op: int, rd: int, rs1: int, rs2: int = 0, rm: int = 0b111) -> None:
+        """Xtrig (custom-0): funct7 = op (0-7), rm in funct3 (0b111 = DYN). Any
+        field values, so illegal encodings too (reserved op or rm, rs2 != 0 on
+        a one-operand op)."""
+        self.word(ref.enc_r(0x0B, rd, rm, rs1, rs2, op))
 
     def halt(self) -> None:
         """End of program: a jump to itself (the test stops when it retires)."""

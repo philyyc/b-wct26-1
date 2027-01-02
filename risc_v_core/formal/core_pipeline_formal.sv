@@ -1,4 +1,4 @@
-// Formal harness for core_pipeline (tasks P2.2-P2.5). Run with `make formal`.
+// Formal harness for core_pipeline (tasks P2.2-P2.6). Run with `make formal`.
 //
 // The pipeline is checked on its own, through its RVFI port (built with
 // RISCV_FORMAL), by bounded model checking from reset. The instruction stream,
@@ -65,13 +65,18 @@
 //   P8  Every fetch address is 4-byte aligned, including fetches on a path
 //       that is later squashed (a misaligned jump target traps, it is never
 //       fetched).
-//   P9  xu plumbing (an M-only form of xu_plumb, architecture spec §10.3):
-//       every request goes to the multiplier or the divider; each retired M
-//       instruction made exactly one request, whose operands are its
-//       rvfi_rs1/rs2_rdata and whose response is its rvfi_rd_wdata (when rd
-//       is not x0); a retired instruction that is not M made none. An
-//       interrupt squashes every instruction not yet committed, so their
-//       requests are dropped (an operation in flight is killed).
+//   P9  xu plumbing (the integer form of xu_plumb, architecture spec §10.3):
+//       every request goes to the multiplier, the divider or the coprocessor
+//       (Xtrig, P2.6); each retired M or Xtrig instruction made exactly one
+//       request, to its unit (M: multiplier for funct3 < 4, else divider),
+//       with its operation (M: funct3[1:0]; Xtrig: funct7[2:0]), its
+//       rounding mode (M: 0; Xtrig: funct3 when static, else frm resolved,
+//       which C4 bounds), its rvfi_rs1/rs2_rdata as operands, and its
+//       response as rvfi_rd_wdata (when rd is not x0); a retired instruction
+//       that is neither made none. An interrupt squashes every instruction
+//       not yet committed, so their requests are dropped (an operation in
+//       flight is killed). Which Xtrig words are legal is the decoder's
+//       (decoder_formal); a custom-0 word that retires without a trap is one.
 //   P10 CSR plumbing (P2.4): commit_o is high exactly in the cycle before a
 //       retirement without a trap. csr_we_o is high exactly before the
 //       retirement of a CSR instruction that writes (CSRRW[I], or CSRRS[I]/
@@ -103,6 +108,8 @@
 // instruction later (1 bubble), a taken transfer, a trap, a store, a value
 // read from f_reg forwarded at distance 1 and 2, an M instruction retired
 // after request back-pressure, an M result read by the next instruction, an
+// Xtrig instruction with a dynamic rounding mode and its result read by the
+// next instruction, an
 // xu instruction killed in its issue cycle, a CSR read right after a CSR
 // write, an interrupt killing an operation in flight, an older instruction
 // retiring as an interrupt is taken, a handler entered by an interrupt, and
@@ -258,7 +265,7 @@ module core_pipeline_formal
   xu_port_props #(
     .ROLE      (1'b1),                      // ROLE_CORE
     .OP_W      (XU_OP_W),
-    .OP_MASK   (32'h0000_000F),             // mul_op_e, div_op_e
+    .OP_MASK   (32'h0000_00FF),             // mul_op_e, div_op_e, Xtrig funct7[2:0] (P9: per unit)
     .L_MAX     (L_MAX),
     .CHECK_X7  (1'b0),
     .READY_MAX (READY_MAX),
@@ -470,7 +477,12 @@ module core_pipeline_formal
   // most two records are live.
 
   logic       f_is_m;          // the retiring instruction is an M instruction
-  logic       f_m_retire;
+  logic       f_is_xtrig;      // ... an Xtrig instruction (custom-0)
+  logic       f_is_xu;         // ... either
+  logic       f_m_retire;      // an xu instruction retires (no trap)
+  xu_unit_e   f_exp_unit;      // its unit, operation and rounding mode
+  xu_op_t     f_exp_op;
+  logic       f_rm_static;     // ... rounding mode in funct3 (not DYN)
   logic       f_req_fire;
   logic       f_rsp_fire;
   logic [1:0] f_n;             // live records
@@ -479,9 +491,17 @@ module core_pipeline_formal
   word_t      f_rec_b   [2];
   word_t      f_rec_d   [2];
   logic [4:0] f_rec_f   [2];
+  xu_unit_e   f_rec_u   [2];
+  xu_op_t     f_rec_o   [2];
+  rm_t        f_rec_r   [2];
 
-  assign f_is_m     = rvfi_insn[6:0] == OPC_OP && rvfi_insn[31:25] == F7_MULDIV;
-  assign f_m_retire = rvfi_valid && f_is_m && !rvfi_trap;
+  assign f_is_m      = rvfi_insn[6:0] == OPC_OP && rvfi_insn[31:25] == F7_MULDIV;
+  assign f_is_xtrig  = rvfi_insn[6:0] == OPC_CUSTOM_0;
+  assign f_is_xu     = f_is_m || f_is_xtrig;
+  assign f_m_retire  = rvfi_valid && f_is_xu && !rvfi_trap;
+  assign f_exp_unit  = f_is_xtrig ? XU_XTRIG : (rvfi_insn[14] ? XU_DIV : XU_MUL);
+  assign f_exp_op    = f_is_xtrig ? xu_op_t'(rvfi_insn[27:25]) : xu_op_t'(rvfi_insn[13:12]);
+  assign f_rm_static = rvfi_insn[14:12] != RM_DYN;
   assign f_req_fire = xu_req_valid && xu_req_ready_i;
   assign f_rsp_fire = xu_rsp_valid_i && xu_rsp_ready;
 
@@ -493,6 +513,9 @@ module core_pipeline_formal
   word_t      f_b_pop   [2];
   word_t      f_d_pop   [2];
   logic [4:0] f_f_pop   [2];
+  xu_unit_e   f_u_pop   [2];
+  xu_op_t     f_o_pop   [2];
+  rm_t        f_r_pop   [2];
 
   always_comb begin
     f_n_pop      = f_n;
@@ -506,6 +529,12 @@ module core_pipeline_formal
     f_d_pop[1]   = f_rec_d[1];
     f_f_pop[0]   = f_rec_f[0];
     f_f_pop[1]   = f_rec_f[1];
+    f_u_pop[0]   = f_rec_u[0];
+    f_u_pop[1]   = f_rec_u[1];
+    f_o_pop[0]   = f_rec_o[0];
+    f_o_pop[1]   = f_rec_o[1];
+    f_r_pop[0]   = f_rec_r[0];
+    f_r_pop[1]   = f_rec_r[1];
     if (f_m_retire && f_n != 2'd0) begin
       f_n_pop      = f_n - 2'd1;
       f_has_pop[0] = f_has_rsp[1];
@@ -513,6 +542,9 @@ module core_pipeline_formal
       f_b_pop[0]   = f_rec_b[1];
       f_d_pop[0]   = f_rec_d[1];
       f_f_pop[0]   = f_rec_f[1];
+      f_u_pop[0]   = f_rec_u[1];
+      f_o_pop[0]   = f_rec_o[1];
+      f_r_pop[0]   = f_rec_r[1];
       f_has_pop[1] = 1'b0;
     end
   end
@@ -536,6 +568,12 @@ module core_pipeline_formal
       f_rec_d[1]   <= f_d_pop[1];
       f_rec_f[0]   <= f_f_pop[0];
       f_rec_f[1]   <= f_f_pop[1];
+      f_rec_u[0]   <= f_u_pop[0];
+      f_rec_u[1]   <= f_u_pop[1];
+      f_rec_o[0]   <= f_o_pop[0];
+      f_rec_o[1]   <= f_o_pop[1];
+      f_rec_r[0]   <= f_r_pop[0];
+      f_rec_r[1]   <= f_r_pop[1];
       // The response belongs to the newest record (one operation in flight).
       if (f_rsp_fire && f_n_pop != 2'd0) begin
         f_has_rsp[f_newest] <= 1'b1;
@@ -547,6 +585,9 @@ module core_pipeline_formal
         f_has_rsp[f_n_pop[0]] <= 1'b0;
         f_rec_a[f_n_pop[0]] <= xu_req_a;
         f_rec_b[f_n_pop[0]] <= xu_req_b;
+        f_rec_u[f_n_pop[0]] <= xu_unit;
+        f_rec_o[f_n_pop[0]] <= xu_req_op;
+        f_rec_r[f_n_pop[0]] <= xu_req_rm;
       end
       // An interrupt squashes every instruction not yet committed: what is
       // left after this cycle's retirement will never retire.
@@ -564,13 +605,16 @@ module core_pipeline_formal
 
   always @(posedge clk_i) begin
     if (f_past_valid && !rst_i) begin
-      if (xu_req_valid) assert (xu_unit == XU_MUL || xu_unit == XU_DIV);
+      if (xu_req_valid) assert (xu_unit == XU_MUL || xu_unit == XU_DIV || xu_unit == XU_XTRIG);
       if (f_req_fire) assert (f_n_pop != 2'd2);
       if (f_rsp_fire) assert (f_n_pop != 2'd0 && !f_has_pop[f_newest]);
       if (f_m_retire) begin
         assert (f_n != 2'd0 && f_has_rsp[0]);
         assert (rvfi_rs1_rdata == f_rec_a[0] && rvfi_rs2_rdata == f_rec_b[0]);
         if (rvfi_rd_addr != '0) assert (rvfi_rd_wdata == f_rec_d[0]);
+        assert (f_rec_u[0] == f_exp_unit && f_rec_o[0] == f_exp_op);
+        if (f_is_m) assert (f_rec_r[0] == RM_RNE);
+        if (f_is_xtrig && f_rm_static) assert (f_rec_r[0] == rvfi_insn[14:12]);
       end
       // A record with its response is the next xu retirement: nothing else
       // retires before it except instructions already past EX.
@@ -685,6 +729,7 @@ module core_pipeline_formal
   // ---- Cover ----------------------------------------------------------------------------
 
   logic f_prev_m;
+  logic f_prev_xtrig;
   logic f_prev_load, f_prev2_load;
   reg_addr_t f_prev_rd, f_prev2_rd;
   logic [1:0] f_since_write;  // retirements since f_reg was written (saturating)
@@ -697,6 +742,7 @@ module core_pipeline_formal
     end else if (rvfi_valid) begin
       f_prev_load   <= rvfi_mem_rmask != 4'b0000;
       f_prev_m      <= f_is_m && !rvfi_trap;
+      f_prev_xtrig  <= f_is_xtrig && !rvfi_trap;
       f_prev_rd     <= rvfi_rd_addr;
       f_prev2_load  <= f_prev_load;
       f_prev2_rd    <= f_prev_rd;
@@ -711,6 +757,8 @@ module core_pipeline_formal
   always @(posedge clk_i) begin
     if (f_past_valid && !rst_i) begin
       cover (xu_kill);                                                   // killed at issue
+      cover (f_m_retire && f_is_xtrig && !f_rm_static);                  // Xtrig, DYN resolved
+      cover (f_rd1 && f_since_write == 2'd0 && f_prev_xtrig);            // Xtrig result, distance 1
       cover (trap_intr && f_xu_outstanding);                             // interrupt kills an op in flight
       cover (trap_intr && rvfi_valid);                                   // older instruction retires as it is taken
       cover (f_xu_outstanding && f_xu_age == 8'(L_MAX) && xu_rsp_valid_i);  // latency L_MAX

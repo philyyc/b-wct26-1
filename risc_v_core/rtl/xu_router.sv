@@ -1,4 +1,4 @@
-// Routes the pipeline's xu port to the multi-cycle units (task P2.3).
+// Routes the pipeline's xu port to the multi-cycle units (tasks P2.3, P2.6).
 // Combinational.
 //
 // The pipeline drives one request bus (op, rm, operands) to every unit, and
@@ -11,8 +11,8 @@
 // kill is not routed: it is a pulse that every unit may see, and a kill while
 // idle has no effect (X11).
 //
-// Units: XU_MUL (mul_unit) and XU_DIV (div_unit). XU_FPU (Phase 3) and
-// XU_XTRIG (the exported coprocessor port, P2.6) are added here.
+// Units: XU_MUL (mul_unit), XU_DIV (div_unit) and XU_XTRIG (the coprocessor
+// port that core_top exports, P2.6). XU_FPU (Phase 3) is added here.
 
 `default_nettype none
 
@@ -42,19 +42,31 @@ module xu_router
   input  logic       div_rsp_valid_i,
   output logic       div_rsp_ready_o,
   input  word_t      div_rsp_data_i,
-  input  logic [4:0] div_rsp_flags_i
+  input  logic [4:0] div_rsp_flags_i,
+
+  // Coprocessor (Xtrig)
+  output logic       xtrig_req_valid_o,
+  input  logic       xtrig_req_ready_i,
+  input  logic       xtrig_rsp_valid_i,
+  output logic       xtrig_rsp_ready_o,
+  input  word_t      xtrig_rsp_data_i,
+  input  logic [4:0] xtrig_rsp_flags_i
 );
 
   logic to_mul;
   logic to_div;
+  logic to_xtrig;
 
-  assign to_mul = (unit_i == XU_MUL);
-  assign to_div = (unit_i == XU_DIV);
+  assign to_mul   = (unit_i == XU_MUL);
+  assign to_div   = (unit_i == XU_DIV);
+  assign to_xtrig = (unit_i == XU_XTRIG);
 
-  assign mul_req_valid_o = req_valid_i && to_mul;
-  assign div_req_valid_o = req_valid_i && to_div;
-  assign mul_rsp_ready_o = rsp_ready_i && to_mul;
-  assign div_rsp_ready_o = rsp_ready_i && to_div;
+  assign mul_req_valid_o   = req_valid_i && to_mul;
+  assign div_req_valid_o   = req_valid_i && to_div;
+  assign xtrig_req_valid_o = req_valid_i && to_xtrig;
+  assign mul_rsp_ready_o   = rsp_ready_i && to_mul;
+  assign div_rsp_ready_o   = rsp_ready_i && to_div;
+  assign xtrig_rsp_ready_o = rsp_ready_i && to_xtrig;
 
   always_comb begin
     unique case (unit_i)
@@ -69,6 +81,12 @@ module xu_router
         rsp_valid_o = div_rsp_valid_i;
         rsp_data_o  = div_rsp_data_i;
         rsp_flags_o = div_rsp_flags_i;
+      end
+      XU_XTRIG: begin
+        req_ready_o = xtrig_req_ready_i;
+        rsp_valid_o = xtrig_rsp_valid_i;
+        rsp_data_o  = xtrig_rsp_data_i;
+        rsp_flags_o = xtrig_rsp_flags_i;
       end
       default: begin
         req_ready_o = 1'b0;

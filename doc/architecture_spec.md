@@ -1,6 +1,6 @@
 # System Architecture Specification
 
-**Version:** 0.98 (draft for review; frozen at Gate G2)
+**Version:** 0.99 (draft for review; frozen at Gate G2)
 **Task:** P1.1 of the [execution plan](execution_plan.md), together with [xtrig_isa_spec.md](xtrig_isa_spec.md)
 **Scope:** the RV32IM + Zicsr + Zfinx core, its FPU, the `Xtrig` coprocessor and the rules that keep all three timeable and verifiable
 
@@ -126,6 +126,8 @@ The rules that matter for the architecture are: one operation in flight; the req
 **Integer units (P2.3).** `core_top` composes `core_pipeline` with the units; `xu_router` routes the port to the unit named by the instruction's `xu_unit` and its response back. `mul_unit` multiplies in four 17 × 17 signed `mul_pipe` slices, one DSP each, with a fixed latency L = 3. `div_unit` divides by radix-2 restoring division, one bit per cycle, with a fixed L = 35 (no early-out). With EX occupancy L + 1 (coprocessor_interface.md §5), a multiply costs 3 cycles of stall and a divide 35.
 
 The coprocessor's port is the same `xu` port, exported from the core top level. Inside the core, the multiplier, divider and FPU use it too. **So the core and its formal harness are developed against a stub unit** (`xu_stub`) with a programmable or nondeterministic latency, response data and flags. This decouples P2 from P3 and P4 (plan G2).
+
+**Coprocessor port (P2.6).** `core_top` exports the port as `xtrig_*` (core side), and `xu_router` routes `Xtrig` instructions to it as it routes M instructions to the integer units; the request bus and `kill` are shared. An `Xtrig` instruction is legal from P2.6 (rules I1–I5 against the `XTRIG_OP_MASK` parameter, DYN resolved from `frm` at decode, AD8), issues, holds EX until the response, writes rd, and accrues its flags into `fflags` at commit; dependent instructions interlock through the EX hold and take the result by forwarding. `misa.X` is set when the mask is not 0. The core tests connect `xu_stub` (RTL, its latency and request back-pressure set by inputs, proved against the unit rules) through a test wrapper; the pipeline BMC keeps the nondeterministic stub.
 
 ### 5.4 CSRs, `fcsr` and serialisation
 
@@ -351,3 +353,4 @@ AD1, AD2, AD3 and AD5 were confirmed on 2026-12-13, and AD8, AD9 and AD10 on 202
 | 0.96 | 2026-12-25 | §5.3: integer units of P2.3 (`core_top`, `xu_router`, multiplier and divider latencies). §9: `make timing` on `core_top`, and the ALU result-mux structure it led to |
 | 0.97 | 2026-12-26 | §4, §5.1 and §5.4 (P2.4): CSR writes, `fflags` accrual and `minstret` at the commit point (MEM) instead of WB; CSR serialisation by waiting in ID while EX holds an instruction or a CSR write is in EX or MEM, instead of waiting for an empty pipeline; counter write semantics |
 | 0.98 | 2026-12-26 | §5.5 (P2.5): traps and interrupts as built (trap unit in `csr_unit`, the victim in MEM or EX, registered interrupt lines, `mret` at the commit point, WFI a no-op) |
+| 0.99 | 2026-12-26 | §5.3 (P2.6): the coprocessor port as built (exported from `core_top`, routed by `xu_router`, `misa.X`), and the RTL `xu_stub` |

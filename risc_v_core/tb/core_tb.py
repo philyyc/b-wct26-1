@@ -1,7 +1,9 @@
-"""Lock-step harness for the core's pipeline tests (tasks P2.2-P2.5).
+"""Lock-step harness for the core's pipeline tests (tasks P2.2-P2.6).
 
 Used by test_core_pipeline.py (core_pipeline with a Python xu stub) and by
-test_core_top.py (core_top, with the real multiplier and divider):
+test_core_top.py (core_top, with the real multiplier and divider, and the
+stub coprocessor rtl/xu_stub.sv on its coprocessor port: the toplevel is
+the wrapper tb/core_top_xu_tb.sv):
 
   - The harness models the instruction and data memories (synchronous,
     one-cycle read latency, instruction data held while imem_req_o is low).
@@ -37,7 +39,13 @@ test_core_top.py (core_top, with the real multiplier and divider):
   - The xu port is checked every cycle by xu_port.XuProtocolChecker (rules
     C1-C9 of the core, X1-X10 of the unit). With core_pipeline, an XuStub
     answers it with random request back-pressure and latency; with core_top,
-    the checker watches the port inside the core.
+    the checker watches the port inside the core, and the test drives the
+    RTL stub coprocessor's latency and back-pressure at random each cycle.
+  - Xtrig (P2.6): the stub coprocessor's result (rv32_iss.xu_stub_result)
+    is what the ISS expects in rd, so a wrong operand, op or rounding mode,
+    or a result written to the wrong place, fails the lock-step check. With
+    core_pipeline the decoder's frm_i is the CsrResponder's frm; with
+    core_top, fflags accrual is checked by every read of fflags/fcsr.
   - Timing is checked exactly: the number of cycles between two retirements
     must be 1; 3 for a reader right after a load and 2 for a reader one
     instruction later (load data reaches readers through the register file,
@@ -47,10 +55,12 @@ test_core_top.py (core_top, with the real multiplier and divider):
     MRET; 5 from an interrupt being taken; plus,
     for an instruction on the xu port, the cycles the unit
     kept it waiting: W + L, the cycles of request back-pressure and the
-    latency (for core_top, L = 3 for a multiply and 35 for a divide, W = 0).
+    latency (for core_top, L = 3 for a multiply and 35 for a divide, W = 0;
+    for Xtrig, W and L as the test drove the stub).
     An unnecessary stall or a missing one fails the test.
   - Each request on the xu port is checked against the ISS: the unit, the
-    operation and the operand values of the instruction that retires.
+    operation, the rounding mode (resolved) and the operand values of the
+    instruction that retires.
   - Every fetch address is 4-byte aligned, also on a squashed (wrong) path.
   - At the end, the data memory seen by the core equals the ISS's.
 
@@ -59,6 +69,7 @@ Random tests are reproducible with COCOTB_RANDOM_SEED (doc/build_system.md).
 
 from __future__ import annotations
 
+import os
 import random
 from collections import Counter
 
@@ -68,7 +79,8 @@ from cocotb.triggers import ReadOnly, RisingEdge, Timer
 
 import rv32_ref as ref
 from rv32_iss import (CSR, EBREAK, ECALL, FENCE, HALT_WORD, IRQ_MEI, IRQ_MTI, MRET, WFI, Asm,
-                      MachineCsrs, Memory, PlainCsrs, Retire, Rv32Iss, reads_for_stall)
+                      MachineCsrs, Memory, PlainCsrs, Retire, Rv32Iss, reads_for_stall,
+                      xu_stub_result)
 from xu_port import XuProtocolChecker, XuSignals, XuStub
 
 CLK_PERIOD_NS = 10
@@ -82,14 +94,33 @@ JALR_REG = 30                  # and use this one only as a JALR base
 # Latency of the real units in core_top (mul_unit.sv, div_unit.sv).
 UNIT_LATENCY = {ref.XU["MUL"]: 3, ref.XU["DIV"]: 35}
 XU_L_MAX = max(UNIT_LATENCY.values())
+XTRIG = ref.XU["XTRIG"]
+STUB_L_MAX = 8                 # core_top_xu_tb's STUB_L_MAX (xu_stub's L_MAX)
 
 
 def xu_compute(unit: int, op: int, a: int, b: int, rm: int) -> tuple[int, int]:
-    """What a correct integer unit returns: used by the stub."""
+    """What a correct unit returns: the M result, or the stub coprocessor's."""
+    if unit == XTRIG:
+        return xu_stub_result(op, rm, a, b)
     names = {ref.XU["MUL"]: ref.MUL_OPS, ref.XU["DIV"]: ref.DIV_OPS}
     if unit not in names or op >= 4 or rm != 0:
         raise AssertionError(f"xu request to unit {unit} with op {op}, rm {rm}")
     return ref.muldiv(names[unit][op], a, b), 0
+
+
+def xtrig_mask_from_env() -> int:
+    """The XTRIG_OP_MASK the core under test was built with (pytest sets it)."""
+    return int(os.environ.get("XTRIG_OP_MASK", str(ref.XTRIG_MASK_ALL)))
+
+
+def pick_latency(rng: random.Random, l_max: int) -> int:
+    """A stub latency, favouring the extremes: 1 (back-to-back) and l_max."""
+    k = rng.random()
+    if k < 0.3:
+        return 1
+    if k < 0.45:
+        return l_max
+    return rng.randint(1, l_max)
 
 
 def skip_handler() -> list[int]:
@@ -142,6 +173,51 @@ class CsrResponder:
         if self.pending is not None:
             self.csrs.write(*self.pending, None)
         self.dut.csr_rdata_i.value = self.csrs.read(int(self.dut.csr_addr_o.value), None)
+        self.dut.frm_i.value = self.csrs.frm()
+
+
+# ---- Stub coprocessor controls (core_top) ---------------------------------------------------
+
+
+class RtlStubDriver:
+    """Drives core_top_xu_tb's stub controls and records, for each Xtrig
+    request, the cycles it waited for req_ready (W) and its latency (L).
+
+    Each cycle the stub gets a random latency for a request accepted in that
+    cycle, and, with probability p_busy, request back-pressure, but never for
+    more than max_req_wait cycles of one request in a row.
+    """
+
+    def __init__(self, dut, rng: random.Random, *, l_max: int = STUB_L_MAX,
+                 p_busy: float = 0.3, max_req_wait: int = 3) -> None:
+        self.dut, self.rng = dut, rng
+        self.l_max, self.p_busy, self.max_req_wait = l_max, p_busy, max_req_wait
+        self.latency = 1
+        self.req_wait = 0
+        self.done: list[tuple[int, int]] = []     # (W, L) of each Xtrig request handshake
+
+    def reset(self) -> None:
+        self.dut.stub_latency_i.value = 1
+        self.dut.stub_stall_i.value = 0
+        self.req_wait = 0
+
+    def sample(self, s) -> None:
+        if s.rst or s.kill:
+            self.req_wait = 0
+            return
+        if s.unit != XTRIG:
+            return
+        if s.req_valid and not s.req_ready:
+            self.req_wait += 1
+        if s.req_fire:
+            self.done.append((self.req_wait, self.latency))
+            self.req_wait = 0
+
+    def drive(self) -> None:
+        self.latency = pick_latency(self.rng, self.l_max)
+        stall = self.req_wait < self.max_req_wait and self.rng.random() < self.p_busy
+        self.dut.stub_latency_i.value = self.latency
+        self.dut.stub_stall_i.value = int(stall)
 
 
 # ---- Harness ------------------------------------------------------------------------------
@@ -158,13 +234,21 @@ class Harness:
         p_irq:      per cycle, the probability of an irq_i pulse (core_pipeline)
                     or of raising each low interrupt line (core_top).
         xu:         "stub" (core_pipeline: XuStub on the xu port) or "units"
-                    (core_top: the real units, the port watched inside).
-        stub_kw:    XuStub options (l_max, p_busy, max_req_wait).
+                    (core_top_xu_tb: the real units and the RTL stub
+                    coprocessor, the port watched inside the core).
+        stub_kw:    XuStub or RtlStubDriver options (l_max, p_busy,
+                    max_req_wait); RtlStubDriver's l_max is at most STUB_L_MAX.
+        xtrig_mask: the core's XTRIG_OP_MASK (the ISS's legality rules);
+                    default: the XTRIG_OP_MASK environment variable, which
+                    the pytest entry points set for each build, else all.
     """
 
     def __init__(self, dut, program: list[int], *, trap_mode: str = "skip",
                  handler: list[int] | None = None, data_seed: int = 1, xu: str = "stub",
-                 stub_kw: dict | None = None, p_irq: float = 0.0) -> None:
+                 stub_kw: dict | None = None, p_irq: float = 0.0,
+                 xtrig_mask: int | None = None) -> None:
+        if xtrig_mask is None:
+            xtrig_mask = xtrig_mask_from_env()
         self.dut = dut
         self.units = xu == "units"
         self.mem = Memory()
@@ -187,12 +271,14 @@ class Harness:
         self.irq_ack = 0
         self.intr_cycle: int | None = None       # an interrupt taken since the last retirement
         self.intr_latency: list[tuple[int, int]] = []   # (cycles from the line rising, victim pc)
-        self.tp = dut.u_core_pipeline if self.units else dut   # trap port
+        self.pipe = dut.u_core_top.u_core_pipeline if self.units else dut
+        self.tp = self.pipe                                     # trap port
         if self.units:
             self.iss = Rv32Iss(self.mem.copy(), RESET_PC, None,
-                               MachineCsrs(mtvec=TRAP_HANDLER, mip_at=self.mip_at))
+                               MachineCsrs(mtvec=TRAP_HANDLER, mip_at=self.mip_at,
+                                           xtrig=xtrig_mask != 0), xtrig_mask)
         else:
-            self.iss = Rv32Iss(self.mem.copy(), RESET_PC, self.vector, PlainCsrs())
+            self.iss = Rv32Iss(self.mem.copy(), RESET_PC, self.vector, PlainCsrs(), xtrig_mask)
         self.retired: list[Retire] = []
         self.cycle = 0
         self.last_retire_cycle: int | None = None
@@ -200,23 +286,30 @@ class Harness:
         self.stats: Counter = Counter()
         self.pending_traps: list = []
         self.xu_mode = xu
-        self.xu_requests: list = []      # (unit, op, a, b) of each request handshake, in order
+        self.xu_requests: list = []      # (unit, op, rm, a, b) of each request handshake, in order
+        kw = {"l_max": 6, "p_busy": 0.3, "max_req_wait": 3, **(stub_kw or {})}
         if xu == "stub":
             self.xu_sig = XuSignals.core(dut)
-            kw = {"l_max": 6, "p_busy": 0.3, "max_req_wait": 3, **(stub_kw or {})}
             frng = random.Random(data_seed ^ 0xF1A6)
 
-            def compute(unit, op, a_, b_, rm):     # the M result, with random flags
-                return xu_compute(unit, op, a_, b_, rm)[0], frng.getrandbits(5)
+            def compute(unit, op, a_, b_, rm):     # M: the result, with random flags
+                data, flags = xu_compute(unit, op, a_, b_, rm)
+                return data, flags if unit == XTRIG else frng.getrandbits(5)
 
             self.stub = XuStub(self.xu_sig, random.Random(data_seed ^ 0x5EED), compute, **kw)
+            self.rtl_stub = None
             l_max = kw["l_max"]
         else:
-            self.xu_sig = XuSignals.core(dut.u_core_pipeline, rst=dut.rst_i)
+            self.xu_sig = XuSignals.core(self.pipe, rst=dut.rst_i)
             self.stub = None
-            l_max = XU_L_MAX
-        self.xu_check = XuProtocolChecker(l_max=l_max, int_unit=xu != "stub", check_c9=True,
-                                          op_ok=lambda op: 0 <= op < 4, name="xu port")
+            kw["l_max"] = min(kw["l_max"], STUB_L_MAX)
+            self.rtl_stub = RtlStubDriver(dut, random.Random(data_seed ^ 0x5EED), **kw)
+            l_max = max(XU_L_MAX, STUB_L_MAX)
+        m_ok = (lambda op: 0 <= op < 4, self.units)            # integer units: no flags (X8)
+        x_ok = (lambda op: 0 <= op < 8 and xtrig_mask >> op & 1, False)
+        self.xu_check = XuProtocolChecker(l_max=l_max, check_c9=True, name="xu port",
+                                          per_unit={ref.XU["MUL"]: m_ok, ref.XU["DIV"]: m_ok,
+                                                    XTRIG: x_ok})
 
     def vector(self, trap_pc: int) -> int:
         return (trap_pc + 4) & ref.MASK32 if self.trap_mode == "skip" else TRAP_HANDLER
@@ -276,6 +369,8 @@ class Harness:
         self.xu_requests.clear()
         if self.stub is not None:
             self.stub.done.clear()
+        if self.rtl_stub is not None:
+            self.rtl_stub.done.clear()
         self.intr_cycle = t
 
     async def reset(self) -> None:
@@ -293,6 +388,8 @@ class Harness:
             dut.irq_i.value = 0
         if self.stub is not None:
             self.stub.reset()
+        if self.rtl_stub is not None:
+            self.rtl_stub.reset()
         if self.csr_port is not None:
             self.csr_port.reset()
         for _ in range(3):
@@ -314,9 +411,11 @@ class Harness:
             xs = self.xu_sig.read()
             self.xu_check.check(xs)
             if xs.req_fire:
-                self.xu_requests.append((xs.unit, xs.req_op, xs.req_a, xs.req_b))
+                self.xu_requests.append((xs.unit, xs.req_op, xs.req_rm, xs.req_a, xs.req_b))
             if self.stub is not None:
                 self.stub.sample(xs)
+            if self.rtl_stub is not None:
+                self.rtl_stub.sample(xs)
             if self.csr_port is not None:
                 self.csr_port.sample()
             self.irq_hist.append(self.irq_lines)
@@ -352,6 +451,8 @@ class Harness:
             self.drive_irq()
             if self.stub is not None:
                 self.stub.drive()
+            if self.rtl_stub is not None:
+                self.rtl_stub.drive()
             if self.csr_port is not None:
                 self.csr_port.drive()
                 # The trap unit: trap_pc_o comes from registers. With irq_i high,
@@ -422,18 +523,27 @@ class Harness:
         if exp.xu is None:
             return 0, 0
         assert self.xu_requests, f"{where}: retired without an xu request"
-        unit, op, a, b = self.xu_requests.pop(0)
+        unit, op, rm, a, b = self.xu_requests.pop(0)
         rs1 = self.iss_operand(exp, 1)
         rs2 = self.iss_operand(exp, 2)
-        assert (unit, op, a, b) == (*exp.xu, rs1, rs2), (
-            f"{where}: xu request (unit, op, a, b) = {(unit, op, hex(a), hex(b))}, expected "
-            f"{(*exp.xu, hex(rs1), hex(rs2))}")
+        assert (unit, op, rm, a, b) == (*exp.xu, exp.xu_rm, rs1, rs2), (
+            f"{where}: xu request (unit, op, rm, a, b) = {(unit, op, rm, hex(a), hex(b))}, "
+            f"expected {(*exp.xu, exp.xu_rm, hex(rs1), hex(rs2))}")
         self.stats[f"xu_{unit}"] += 1
         if self.stub is not None:
             done = self.stub.done.pop(0)
             assert done.rsp_wait == 0, f"{where}: the core held rsp_ready low"
             self.stats["xu_req_wait"] += done.req_wait
+            if unit == XTRIG:
+                assert done.flags == exp.flags, f"{where}: stub flags differ from the ISS's"
+                self.stats[f"xtrig_lat_{done.latency}"] += 1
             return done.req_wait + done.latency, done.flags
+        if unit == XTRIG:
+            assert self.rtl_stub.done, f"{where}: no Xtrig request recorded"
+            wait, lat = self.rtl_stub.done.pop(0)
+            self.stats["xu_req_wait"] += wait
+            self.stats[f"xtrig_lat_{lat}"] += 1
+            return wait + lat, exp.flags
         return UNIT_LATENCY[unit], 0
 
     @staticmethod
@@ -606,6 +716,64 @@ def xu_hazard_program(rng: random.Random) -> Asm:
     return a
 
 
+def xtrig_hazard_program(rng: random.Random, halt: bool = True) -> Asm:
+    """Xtrig instructions (P2.6) against every hazard the pipeline handles.
+
+    For each operation: operands forwarded into the request, dependent Xtrig
+    instructions back to back (the interlock: each waits in ID until the
+    previous result can be forwarded from MEM), the result forwarded to ALU,
+    store, branch, M and CSR consumers, load-use into an Xtrig instruction,
+    and the rounding mode: static, and DYN right after a write to frm (it
+    waits in ID until the write commits, then decodes with the new frm),
+    with frm = 5 (DYN illegal, rule I5). Illegal forms: a reserved rm,
+    rs2 != 0 on a one-operand op, a reserved op. The flags accrued into
+    fflags are read and cleared after each operation (core_top).
+    """
+    a = Asm()
+    init_regs(a, rng, range(1, 31))
+    a.li(DATA_REG, DATA_BASE)
+    a.csr("csrrwi", 0, "frm", 0)
+    a.csr("csrrwi", 0, "fflags", 0)
+    a.csr("csrrw", 0, "mscratch", 0)      # not reset by the core
+    for op in ref.XTRIG_OPS:
+        def b(r: int) -> int:             # rs2: only atan2 has a second operand
+            return r if op == 5 else 0
+        a.addi(5, 1, 3)
+        a.addi(6, 2, -7)
+        a.xtrig(op, 7, 5, b(6))           # rs1 from WB, rs2 from MEM
+        a.xtrig(op, 8, 7, b(5))           # rs1 = the previous Xtrig result
+        a.xtrig(op, 9, 8, b(8))           # and again
+        a.r("add", 10, 9, 8)              # distance 1 and 2
+        a.xtrig(op, 11, 3, b(4), rm=1)
+        a.store("sw", 11, DATA_REG, 4)    # store data, distance 1
+        a.xtrig(op, 12, 1, b(2), rm=4)
+        a.branch("beq", 12, 12, a.pc + 8) # taken, on the result
+        a.nop()
+        a.load("lw", 14, DATA_REG, 8)
+        a.xtrig(op, 15, 14, b(3))         # load-use
+        a.xtrig(op, 16, 1, b(2), rm=3)
+        a.r("mul", 17, 16, 16)            # Xtrig -> M
+        a.r("div", 18, 17, 3)
+        a.xtrig(op, 19, 18, b(18))        # M -> Xtrig
+        a.xtrig(op, 0, 19, b(1))          # to x0
+        a.csr("csrrw", 20, "mscratch", 19)    # the result as a CSR write operand
+        a.csr("csrrwi", 0, "frm", rng.randint(1, 4))
+        a.xtrig(op, 21, 20, b(1))         # DYN with the new frm
+        a.csr("csrrwi", 0, "frm", 5)
+        a.xtrig(op, 22, 21, b(1))         # DYN with frm = 5: illegal
+        a.xtrig(op, 23, 21, b(1), rm=2)   # static: legal
+        a.csr("csrrwi", 0, "frm", 0)
+        a.csr("csrrs", 24, "fflags", 0)   # flags accrued so far
+        a.csr("csrrwi", 0, "fflags", 0)
+        a.xtrig(op, 25, 1, b(2), rm=5)    # reserved rm: illegal
+        if op != 5:
+            a.xtrig(op, 26, 1, 2)         # rs2 != 0 on a one-operand op: illegal
+    a.xtrig(3, 27, 1, 0)                  # reserved op: illegal
+    if halt:
+        a.halt()
+    return a
+
+
 def csr_hazard_program(rng: random.Random, csrs=("mscratch", "mtval")) -> Asm:
     """CSR instructions against every hazard the pipeline handles.
 
@@ -652,10 +820,10 @@ def csr_hazard_program(rng: random.Random, csrs=("mscratch", "mtval")) -> Asm:
 POOL = [1, 2, 3, 4, 5, 6, 7, 8]
 R_OPS = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
 I_OPS = ["addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai"]
-# Words that trap: ECALL, EBREAK, not-yet-supported Xtrig, a write to a
-# read-only CSR (csrrw a0, mhartid, a0), an access to a CSR that does not exist
-# (csrr a0, 0x7C0), and illegal words.
-TRAP_WORDS = [ECALL, EBREAK, 0xF145_1573, 0x7C00_2573, 0x0000_850B, 0x0000_0000, 0xFFFF_FFFF]
+# Words that trap: ECALL, EBREAK, Xtrig with a reserved op (funct7 = 3, rule
+# I1), a write to a read-only CSR (csrrw a0, mhartid, a0), an access to a CSR
+# that does not exist (csrr a0, 0x7C0), and illegal words.
+TRAP_WORDS = [ECALL, EBREAK, 0xF145_1573, 0x7C00_2573, 0x0600_850B, 0x0000_0000, 0xFFFF_FFFF]
 
 # CSRs the random programs access: the writable ones (initialised first, as
 # the core does not reset them), counters, read-only ones (a write traps), a
@@ -679,6 +847,20 @@ def random_csr(a: Asm, rng: random.Random, reg) -> None:
     a.csr(name, reg(), csr, src)
 
 
+def random_xtrig(a: Asm, rng: random.Random, reg, legal_only: bool = False) -> None:
+    """One random Xtrig instruction: mostly legal (an op of the full set, a
+    static rounding mode or DYN, rs2 = 0 on a one-operand op), else with a
+    reserved op or rm, or rs2 != 0 on a one-operand op (illegal, rules I1-I4;
+    an op the core's XTRIG_OP_MASK leaves out is illegal too). DYN is legal
+    only while frm <= 4 (I5), which the random frm/fcsr writes change."""
+    k = 1.0 if legal_only else rng.random()
+    op = rng.choice(list(ref.XTRIG_OPS)) if k > 0.04 else 3
+    rm = rng.choice([0, 1, 2, 3, 4, 7, 7, 7]) if k > 0.02 else rng.choice([5, 6])
+    two = op == 5
+    rs2 = reg() if two or k < 0.06 else 0
+    a.xtrig(op, reg(), reg(), rs2, rm)
+
+
 def enable_interrupts(a: Asm) -> None:
     """mie.MTIE, mie.MEIE and mstatus.MIE set (uses x1)."""
     a.li(1, 1 << IRQ_MTI | 1 << IRQ_MEI)
@@ -687,11 +869,13 @@ def enable_interrupts(a: Asm) -> None:
 
 
 def random_program(rng: random.Random, length: int, *, p_mul: float = 0.0,
-                   p_div: float = 0.0, p_csr: float = 0.0, irq: bool = False) -> list[int]:
+                   p_div: float = 0.0, p_csr: float = 0.0, p_xtrig: float = 0.0,
+                   irq: bool = False) -> list[int]:
     """A random program that ends: every branch and jump goes forward.
 
-    p_mul, p_div and p_csr are the probabilities of a multiply, a divide and a
-    CSR instruction (instead of the RV32I mix) at each instruction. With irq,
+    p_mul, p_div, p_csr and p_xtrig are the probabilities of a multiply, a
+    divide, a CSR instruction and an Xtrig instruction (random_xtrig) instead
+    of the RV32I mix at each instruction. With irq,
     interrupts are enabled first (core_top). MRET appears in a sequence that
     sets mepc to a forward target (with mstatus.MIE cleared, so an interrupt
     cannot overwrite mepc before the MRET).
@@ -727,6 +911,9 @@ def random_program(rng: random.Random, length: int, *, p_mul: float = 0.0,
             continue
         if m < p_mul + p_div + p_csr:
             random_csr(a, rng, reg)
+            continue
+        if m < p_mul + p_div + p_csr + p_xtrig:
+            random_xtrig(a, rng, reg)
             continue
         k = rng.random()
         if k < 0.22:

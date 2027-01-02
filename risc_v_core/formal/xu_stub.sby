@@ -1,0 +1,28 @@
+# SymbiYosys job for xu_stub (task P2.6). Run with `make formal`.
+#   prove: k-induction proof of the xu port rules (xu_port_props, ROLE_UNIT)
+#          and the programmed latency, for any request stream the core may send
+#   cover: back-pressure, latencies 1 and L_MAX, a kill in flight are reached
+# Keep [files] in step with ../rtl/sources.f.
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 12
+cover: mode cover
+cover: depth 14
+
+[engines]
+smtbmc yices
+
+[script]
+read_slang -D FORMAL core_pkg.sv xu_stub.sv xu_port_props.sv xu_stub_formal.sv --top xu_stub_formal
+prep -top xu_stub_formal
+
+[files]
+../rtl/core_pkg.sv
+../rtl/xu_stub.sv
+xu_port_props.sv
+xu_stub_formal.sv

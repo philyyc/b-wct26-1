@@ -1,11 +1,11 @@
-"""cocotb tests for the 5-stage pipeline core_pipeline (tasks P2.2-P2.5), and their pytest entry point.
+"""cocotb tests for the 5-stage pipeline core_pipeline (tasks P2.2-P2.6), and their pytest entry point.
 
 The pipeline is tested on its own, with no CSR file, trap unit or real
 multi-cycle unit: core_tb.Harness models the memories and the trap unit, a
 CsrResponder answers the CSR port with plain registers, and an xu_port.XuStub
 answers the xu port with random request back-pressure and random latency (1
 to 6 cycles by default), computing M results in Python with random exception
-flags.
+flags, and Xtrig results as the stub coprocessor does (rv32_iss.xu_stub_result).
 Every retirement is checked in lock-step with the ISS, every cycle of the xu
 port against the protocol rules, and every retirement gap exactly
 (core_tb.py lists the checks).
@@ -19,8 +19,11 @@ read results through forwarding, a write squashed by a branch, an illegal
 access, and the exception flags each commit reports. MRET and interrupts
 (P2.5): MRET's redirect to mepc and the instructions it squashes, and random
 programs with random interrupt pulses, which take the instruction in MEM or,
-with MEM empty, the one in EX, killing an xu operation in flight. Random
-programs mix every instruction class, M, CSR and MRET included.
+with MEM empty, the one in EX, killing an xu operation in flight. Xtrig
+(P2.6): every hazard of an Xtrig instruction (xtrig_hazard_program), with
+DYN resolved from the CSR responder's frm, every latency from 1 to 8, and
+dependent Xtrig instructions back to back. Random programs mix every
+instruction class, M, CSR, MRET and Xtrig included.
 
 Random tests are reproducible with COCOTB_RANDOM_SEED (doc/build_system.md).
 """
@@ -33,9 +36,10 @@ from pathlib import Path
 
 import cocotb
 
-from core_tb import (DATA_BASE, DATA_REG, TRAP_HANDLER, csr_hazard_program, forwarding_distances,
-                     init_regs, random_program, run_program, xu_forwarding, xu_hazard_program,
-                     zero_regs)
+import rv32_ref as ref
+from core_tb import (DATA_BASE, DATA_REG, TRAP_HANDLER, XTRIG, csr_hazard_program,
+                     forwarding_distances, init_regs, random_program, run_program, xu_forwarding,
+                     xtrig_hazard_program, xu_hazard_program, zero_regs)
 from rv32_iss import EBREAK, ECALL, FENCE, MRET, WFI, Asm
 
 
@@ -199,7 +203,8 @@ async def traps(dut):
     a.r("add", 5, 1, 2)
     a.word(0x0220_8033)                       # mul x0, x1, x2: legal from P2.3, no write
     a.word(0x3420_2573)                       # csrrs a0, mcause, x0: legal from P2.4
-    a.word(0x0000_850B)                       # trig.sin a0, ra: illegal for now
+    a.word(0x0000_850B)                       # trig.sin a0, ra: legal from P2.6
+    a.word(0x0600_850B)                       # Xtrig, reserved op 3: illegal
     a.word(WFI)                               # no-op
     a.word(FENCE)                             # no-op
     for name, off in (("lh", 1), ("lhu", 3), ("lw", 1), ("lw", 2), ("lw", 3)):
@@ -334,6 +339,73 @@ async def csr_plumbing(dut):
     assert any(r.trap and r.is_csr for r in h.retired), "no illegal CSR access"
 
 
+# ---- Xtrig on the coprocessor port (P2.6) -------------------------------------------------
+
+
+def xtrig_forwarding(retired) -> Counter:
+    """Uses of an Xtrig result at distance 1, 2, 3 by the next retirements, and
+    by an Xtrig instruction right behind it (the interlock)."""
+    def is_xtrig(r) -> bool:
+        return r.xu is not None and r.xu[0] == XTRIG
+
+    c: Counter = Counter()
+    last: dict[int, int] = {}          # rd -> index of the Xtrig instruction that wrote it last
+    for n, r in enumerate(retired):
+        for rs in {r.rs1_addr, r.rs2_addr} - {0}:
+            if rs in last and n - last[rs] <= 3:
+                c[f"d{n - last[rs]}"] += 1
+                if n - last[rs] == 1 and is_xtrig(r):
+                    c["xtrig_to_xtrig_d1"] += 1
+        if r.rd_addr:
+            if is_xtrig(r):
+                last[r.rd_addr] = n
+            else:
+                last.pop(r.rd_addr, None)
+        if r.trap or r.redirect:
+            last = {k: v - 10 for k, v in last.items()}
+    return c
+
+
+@cocotb.test()
+async def xtrig_hazards(dut):
+    """Xtrig with forwarding, interlock, load-use, DYN after frm writes, illegal forms."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    h = await run_program(dut, xtrig_hazard_program(rng).assemble(),
+                          data_seed=rng.getrandbits(32))
+    fwd = xtrig_forwarding(h.retired)
+    dut._log.info(f"gaps: {dict(h.stats)}; xtrig forwarding: {dict(fwd)}")
+    n_ops = len(ref.XTRIG_OPS)
+    assert h.stats[f"xu_{XTRIG}"] == 11 * n_ops, h.stats
+    assert fwd["d1"] >= 5 * n_ops and fwd["d2"] >= n_ops, fwd
+    assert fwd["xtrig_to_xtrig_d1"] >= 2 * n_ops, fwd
+    illegal = sum(1 for r in h.retired if r.trap and r.insn & 0x7F == 0x0B)
+    assert illegal == 3 * n_ops, f"{illegal} illegal Xtrig words trapped"   # see the program
+    rms = Counter(r.xu_rm for r in h.retired if r.xu is not None and r.xu[0] == XTRIG)
+    assert set(rms) == {0, 1, 2, 3, 4}, f"rounding modes on the port: {rms}"
+    assert h.stats["after_csr_write"] + h.stats["after_csr_write+csr"] >= 5 * n_ops, h.stats
+
+
+@cocotb.test()
+async def xtrig_latency(dut):
+    """Every latency 1-8 with back-pressure; at latency 1 without, one bubble per Xtrig."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    h = await run_program(dut, xtrig_hazard_program(rng).assemble(),
+                          data_seed=rng.getrandbits(32), stub_kw={"l_max": 8, "p_busy": 0.4})
+    assert all(h.stats[f"xtrig_lat_{k}"] > 0 for k in range(1, 9)), h.stats
+    assert h.stats["xu_req_wait"] > 20, h.stats
+    a = Asm()
+    init_regs(a, rng, range(1, 9))
+    for _ in range(20):
+        a.xtrig(0, 5, 1)
+        a.xtrig(1, 6, 5)                  # dependent, back to back
+        a.xtrig(5, 7, 6, 5)
+        a.r("add", 8, 7, 6)
+    a.halt()
+    h = await run_program(dut, a.assemble(), stub_kw={"p_busy": 0.0, "l_max": 1})
+    gaps = [g for g, r in zip(h.gaps, h.retired) if r.xu is not None]
+    assert set(gaps) == {2}, f"gaps of Xtrig instructions: {sorted(set(gaps))}"
+
+
 # ---- MRET and interrupts (P2.5) -----------------------------------------------------------
 
 
@@ -375,7 +447,8 @@ async def interrupts(dut):
     totals: Counter = Counter()
     port: Counter = Counter()
     for _ in range(30):
-        h = await run_program(dut, random_program(rng, 300, p_mul=0.10, p_div=0.08, p_csr=0.04),
+        h = await run_program(dut, random_program(rng, 300, p_mul=0.08, p_div=0.06, p_csr=0.04,
+                                                  p_xtrig=0.06),
                               data_seed=rng.getrandbits(32), p_irq=0.04,
                               stub_kw={"l_max": rng.choice([3, 6, 12])})
         totals.update(h.stats)
@@ -399,7 +472,8 @@ async def random_programs(dut):
     xu_fwd: Counter = Counter()
     port: Counter = Counter()
     for n in range(60):
-        h = await run_program(dut, random_program(rng, 400, p_mul=0.06, p_div=0.04, p_csr=0.04),
+        h = await run_program(dut, random_program(rng, 400, p_mul=0.05, p_div=0.03, p_csr=0.04,
+                                                  p_xtrig=0.04),
                               data_seed=rng.getrandbits(32),
                               stub_kw={"l_max": rng.choice([1, 3, 6, 12])})
         totals.update(h.stats)
@@ -419,6 +493,7 @@ async def random_programs(dut):
     assert all(xu_fwd[k] > 50 for k in ("result_d1", "result_d2", "result_d3",
                                         "operand_d1", "operand_d2")), xu_fwd
     assert port["kill"] > 10 and port["req_wait"] > 100, port
+    assert totals[f"xu_{XTRIG}"] > 450, totals
 
 
 def test_core_pipeline():

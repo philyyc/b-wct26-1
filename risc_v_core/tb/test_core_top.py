@@ -1,9 +1,12 @@
-"""cocotb tests for the core top level core_top (tasks P2.3-P2.5), and their pytest entry point.
+"""cocotb tests for the core top level core_top (tasks P2.3-P2.6), and their pytest entry point.
 
 core_top is the pipeline with its multi-cycle units, the multiplier (latency
-3) and the divider (latency 35) behind xu_router, and the CSR file and trap
+3) and the divider (latency 35) behind xu_router, the CSR file and trap
 unit csr_unit (built with MTVEC_RESET = TRAP_HANDLER, where the harness puts
-a handler). The same lock-step harness as
+a handler), and the coprocessor port, to which the toplevel wrapper
+tb/core_top_xu_tb.sv connects the stub coprocessor rtl/xu_stub.sv, whose
+latency (1-8) and request back-pressure the harness sets at random each
+cycle. The same lock-step harness as
 the pipeline tests (core_tb.Harness) checks every retirement against the ISS,
 every retirement gap exactly (an M instruction waits exactly its unit's
 latency in EX), and the xu port inside the core every cycle against the
@@ -31,8 +34,20 @@ protocol rules, so the real units' handshakes are checked in the core too.
                    both causes and their priority, masking by mie and
                    mstatus.MIE, WFI, and a divide interrupted in flight (the
                    interrupt does not wait for the divider)
+  xtrig_hazards    Xtrig instructions (P2.6) against every hazard, DYN after
+                   frm writes, illegal forms, and fflags accrual read back
+  xtrig_latency    every stub latency with back-pressure, and dependent Xtrig
+                   instructions back to back at latency 1
+  xtrig_masks      misa.X and the Xtrig operations the core implements: runs
+                   in the full build and in builds with XTRIG_OP_MASK = 0 (no
+                   coprocessor: every Xtrig word is illegal) and without
+                   asin/acos
   random_programs  40 random programs of 300 instructions with every
-                   instruction class, M and CSR heavy, with interrupts
+                   instruction class, M, CSR and Xtrig heavy, with interrupts
+
+The pytest entry point builds core_top_xu_tb once per XTRIG_OP_MASK in MASKS
+(passed to the harness in the XTRIG_OP_MASK environment variable); the
+builds with a reduced mask run only xtrig_masks.
 
 Random tests are reproducible with COCOTB_RANDOM_SEED (doc/build_system.md).
 """
@@ -45,11 +60,12 @@ from collections import Counter
 from pathlib import Path
 
 import cocotb
+import pytest
 
 import rv32_ref as ref
-from core_tb import (CSR_INIT, DATA_BASE, DATA_REG, TRAP_HANDLER, csr_hazard_program,
-                     forwarding_distances, init_regs, random_program, run_program, xu_forwarding,
-                     xu_hazard_program)
+from core_tb import (CSR_INIT, DATA_BASE, DATA_REG, TRAP_HANDLER, XTRIG, csr_hazard_program,
+                     forwarding_distances, init_regs, random_program, random_xtrig, run_program,
+                     xtrig_hazard_program, xtrig_mask_from_env, xu_forwarding, xu_hazard_program)
 from rv32_iss import CSR, CSR_ADDRS, EBREAK, ECALL, IRQ_MEI, IRQ_MTI, MRET, WFI, Asm, csr_legal
 
 
@@ -312,6 +328,7 @@ async def interrupts(dut):
         a.r("div", 6, 1, 2)
         a.r("add", 7, 6, 3)
         a.r("mul", 8, 7, 4)
+        a.xtrig(rng.choice([0, 1, 2, 4]), 11, 8)       # killed in flight by some interrupts
         a.load("lw", 9, DATA_REG, 4 * rng.randrange(64))
         a.store("sw", 8, DATA_REG, 4 * rng.randrange(64))
         a.word(WFI)
@@ -356,8 +373,8 @@ async def random_programs(dut):
     xu_fwd: Counter = Counter()
     port: Counter = Counter()
     for _ in range(40):
-        h = await run_program(dut, random_program(rng, 300, p_mul=0.12, p_div=0.06, p_csr=0.06,
-                                                  irq=True),
+        h = await run_program(dut, random_program(rng, 300, p_mul=0.10, p_div=0.05, p_csr=0.06,
+                                                  p_xtrig=0.06, irq=True),
                               data_seed=rng.getrandbits(32), xu="units", p_irq=0.005)
         totals.update(h.stats)
         dist.update(forwarding_distances(h.retired))
@@ -365,7 +382,7 @@ async def random_programs(dut):
         port.update(h.xu_check.stats)
     dut._log.info(f"gaps: {dict(totals)}; forwarding distances: {dict(dist)}; "
                   f"xu forwarding: {dict(xu_fwd)}; port: {dict(port)}")
-    assert totals["xu_1"] > 1000 and totals["xu_2"] > 500, totals
+    assert totals["xu_1"] > 800 and totals["xu_2"] > 400, totals
     for kind in ("seq_all", "taken_all", "load_use_1_all", "trap_all", "after_csr_write_all",
                  "seq+csr"):
         assert totals[kind] > 50, f"too few '{kind}' cases: {totals}"
@@ -374,16 +391,87 @@ async def random_programs(dut):
     assert port["kill"] > 10, port
     assert totals[f"intr_{IRQ_MTI}"] + totals[f"intr_{IRQ_MEI}"] > 100, totals
     assert totals["mret_all"] > 100, totals
+    assert totals[f"xu_{XTRIG}"] > 350, totals
 
 
-def test_core_top():
-    """Build core_top with RVFI on Verilator and run the cocotb tests above."""
+# ---- Coprocessor port (P2.6) ------------------------------------------------------------
+
+
+@cocotb.test()
+async def xtrig_hazards(dut):
+    """Xtrig with every hazard, DYN after frm writes, illegal forms, fflags read back."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    h = await run_program(dut, xtrig_hazard_program(rng).assemble(),
+                          data_seed=rng.getrandbits(32), xu="units")
+    n_ops = len(ref.XTRIG_OPS)
+    assert h.stats[f"xu_{XTRIG}"] == 11 * n_ops, h.stats
+    flags = [r.rd_wdata for r in h.retired if r.is_csr and (r.insn >> 20) == 0x001
+             and r.rd_addr == 24]
+    assert len(flags) == n_ops and all(flags), f"fflags read after each op: {flags}"
+
+
+@cocotb.test()
+async def xtrig_latency(dut):
+    """Every stub latency with back-pressure; latency 1 without: one bubble per Xtrig."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    h = await run_program(dut, xtrig_hazard_program(rng).assemble(), xu="units",
+                          data_seed=rng.getrandbits(32), stub_kw={"l_max": 8, "p_busy": 0.4})
+    assert all(h.stats[f"xtrig_lat_{k}"] > 0 for k in range(1, 9)), h.stats
+    assert h.stats["xu_req_wait"] > 20, h.stats
+    a = Asm()
+    init_regs(a, rng, range(1, 9))
+    for _ in range(20):
+        a.xtrig(0, 5, 1)
+        a.xtrig(1, 6, 5)                  # dependent, back to back
+        a.xtrig(5, 7, 6, 5)
+        a.r("add", 8, 7, 6)
+    a.halt()
+    h = await run_program(dut, a.assemble(), xu="units", stub_kw={"p_busy": 0.0, "l_max": 1})
+    gaps = [g for g, r in zip(h.gaps, h.retired) if r.xu is not None]
+    assert set(gaps) == {2}, f"gaps of Xtrig instructions: {sorted(set(gaps))}"
+
+
+@cocotb.test()
+async def xtrig_masks(dut):
+    """misa.X and which Xtrig operations are legal, for the core's XTRIG_OP_MASK."""
+    rng = random.Random(cocotb.RANDOM_SEED)
+    mask = xtrig_mask_from_env()
+    a = xtrig_hazard_program(rng, halt=False)
+    a.csr("csrrs", 1, "misa", 0)
+    init_regs(a, rng, range(1, 31))
+    for _ in range(200):
+        random_xtrig(a, rng, lambda: rng.randint(0, 31))
+    a.halt()
+    h = await run_program(dut, a.assemble(), xu="units", data_seed=rng.getrandbits(32))
+    misa = next(r.rd_wdata for r in h.retired if r.is_csr and r.insn >> 20 == 0x301)
+    assert misa >> 23 & 1 == int(mask != 0), f"misa = {misa:#x}"
+    ops = Counter(r.xu[1] for r in h.retired if r.xu is not None and r.xu[0] == XTRIG)
+    expected = {op for op in ref.XTRIG_OPS if mask >> op & 1}
+    assert set(ops) == expected, f"Xtrig ops executed: {dict(ops)}, mask {mask:#04x}"
+    trapped = sum(1 for r in h.retired if r.trap and r.insn & 0x7F == 0x0B)
+    assert trapped > (0 if mask else 100), trapped
+
+
+# The core's XTRIG_OP_MASK in each build: a full coprocessor, none, and one
+# without asin and acos (as test_decoder.py).
+MASKS = {"all": ref.XTRIG_MASK_ALL, "none": 0b0000_0000, "no_asin_acos": 0b0011_0111}
+
+
+@pytest.mark.parametrize("mask_name", list(MASKS))
+def test_core_top(mask_name, monkeypatch):
+    """Build core_top (in core_top_xu_tb) with RVFI on Verilator and run the cocotb tests above."""
     from cocotb_flow import run_cocotb
 
+    block_dir = Path(__file__).resolve().parents[1]
+    mask = MASKS[mask_name]
+    monkeypatch.setenv("XTRIG_OP_MASK", str(mask))
     run_cocotb(
-        block_dir=Path(__file__).resolve().parents[1],
-        toplevel="core_top",
+        block_dir=block_dir,
+        toplevel="core_top_xu_tb",
         test_module="test_core_top",
         defines={"RISCV_FORMAL": 1},
-        parameters={"MTVEC_RESET": TRAP_HANDLER},
+        parameters={"MTVEC_RESET": TRAP_HANDLER, "XTRIG_OP_MASK": f"8'd{mask}"},
+        extra_sources=[block_dir / "tb" / "core_top_xu_tb.sv"],
+        build_name=f"core_top_{mask_name}",
+        testcase=None if mask_name == "all" else "xtrig_masks",
     )

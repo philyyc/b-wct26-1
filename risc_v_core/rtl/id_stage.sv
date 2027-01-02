@@ -1,4 +1,4 @@
-// Instruction decode stage (tasks P2.2-P2.5). Combinational.
+// Instruction decode stage (tasks P2.2-P2.6). Combinational.
 //
 // Decodes the instruction returned by the instruction memory, marks the
 // exceptions found in ID, chooses the forwarding source of each operand
@@ -15,10 +15,14 @@
 //   EBREAK               breakpoint; mtval = the PC
 // An instruction with an exception has every effect cleared (core_pkg).
 //
-// Instruction classes added by later tasks decode as illegal for now, so the
-// pipeline has a defined behaviour for every word (removed task by task):
-//   Xtrig (custom-0)  P2.6      Zfinx  P3.6
-// MRET (P2.5) is marked in the payload and takes effect at the commit point.
+// Zfinx (P3.6) is the one instruction class still to come: the decoder marks
+// its words illegal, and an FPU unit in the payload is treated as illegal
+// here too, so the pipeline has a defined behaviour for every word. MRET
+// (P2.5) is marked in the payload and takes effect at the commit point.
+// Xtrig (P2.6) goes to the coprocessor on the xu port; the decoder checks ISA
+// rules I1-I5 against XTRIG_OP_MASK and resolves DYN from frm_i, so an Xtrig
+// instruction that reaches EX is legal with a resolved rounding mode
+// (interface rule C4).
 // M instructions (P2.3) go to the multiplier or divider on the xu port. CSR
 // instructions (P2.4) read and write the CSR file (csr_unit) from EX and MEM;
 // their legality is checked here from the address (core_pkg::csr_access_legal),
@@ -34,7 +38,9 @@
 
 module id_stage
   import core_pkg::*;
-(
+#(
+  parameter logic [7:0] XTRIG_OP_MASK = XTRIG_OP_MASK_ALL   // implemented Xtrig ops (rule I2)
+) (
   input  word_t     pc_i,
   input  word_t     inst_i,
   input  rm_t       frm_i,            // fcsr.frm
@@ -62,7 +68,9 @@ module id_stage
 
   decoded_t dec;
 
-  decoder u_decoder (
+  decoder #(
+    .XTRIG_OP_MASK (XTRIG_OP_MASK)
+  ) u_decoder (
     .inst_i (inst_i),
     .frm_i  (frm_i),
     .dec_o  (dec)
@@ -74,10 +82,9 @@ module id_stage
   logic csr_illegal;
   exc_t exc;
 
-  // M (XU_MUL, XU_DIV) is supported from P2.3 and CSR instructions from P2.4;
-  // XU_FPU is never decoded before Phase 3, and Xtrig follows with the
-  // coprocessor port (P2.6).
-  assign not_yet_supported = (dec.xu_unit == XU_FPU) || (dec.xu_unit == XU_XTRIG);
+  // M (XU_MUL, XU_DIV) is supported from P2.3, CSR instructions from P2.4 and
+  // Xtrig (XU_XTRIG) from P2.6; XU_FPU is never decoded before Phase 3.
+  assign not_yet_supported = (dec.xu_unit == XU_FPU);
   assign csr_illegal       = dec.csr && !csr_access_legal(dec.csr_addr, dec.csr_write);
 
   always_comb begin

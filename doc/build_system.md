@@ -126,7 +126,7 @@ Options, set in the environment:
 
 Example: `COCOTB_TEST_FILTER=random_backpressure WAVES=1 make -C verification/hello_world sim`.
 
-Parameterised designs pass `parameters={...}` and a distinct `build_name` to `run_cocotb()`, so each configuration builds in its own folder. Use `@pytest.mark.parametrize` to sweep configurations such as `TRIG_IMPL`.
+Parameterised designs pass `parameters={...}` and a distinct `build_name` to `run_cocotb()`, so each configuration builds in its own folder. Use `@pytest.mark.parametrize` to sweep configurations such as `TRIG_IMPL`. A configuration that needs only some of the module's tests passes their names as `testcase=`. A test-only wrapper (a toplevel that connects the design to a model, such as `risc_v_core/tb/core_top_xu_tb.sv`) is passed as `extra_sources=[...]`.
 
 ## Formal
 

@@ -100,7 +100,7 @@ An M instruction is decoded in ID with `xu_unit` = MUL or DIV. In its first cycl
 
 **Timing proxy result (ECP5, `make timing` on `core_top`).** 83.8 MHz with seed 1 (80–86 MHz over four seeds), 4 DSP multipliers, about 2800 LUT4 and 1200 flip-flops in the wrapper. A first version selected the `xu` response with a 2:1 mux after the ALU result and reached only 67–71 MHz. Experiments showed that this mux, on the forwarding → adder → `ex_mem` path, cost about 10 MHz, and the units' extra area about 6 MHz. The ALU now shares one adder between ADD, SUB, SLT and SLTU, its sum reaches the result through a single 2:1 mux, and the `xu` response joins the other early results (logic, shifts) ahead of it ([`alu.sv`](rtl/alu.sv)). Registering the request one cycle later, to take the unit inputs off the forwarding net, gave nothing (74–76 MHz) and was not kept. The unit paths themselves are far from critical: on their own, the 17 × 17 split with a 3-input add reached 134–136 MHz.
 
-**Design decisions (proposed, for confirmation).**
+**Design decisions (confirmed 2027-01-02).**
 
 | # | Decision | Why |
 |---|---|---|
@@ -136,7 +136,7 @@ A CSR instruction is checked in ID: an address that does not exist, or a write t
 
 **Timing proxy result (ECP5, `make timing` on `core_top`).** 84.8 MHz with seed 1 (81–85 MHz over three seeds), about 4000 LUT4 and 1550 flip-flops. The first version formed the new CSR value in EX, behind the forwarding muxes, and the ID/EX payload's load enable included the branch flush; it reached 70–80 MHz. Two changes restored the margin: the new value is now formed in MEM from the registered old value and operand, and the ID/EX payload loads whenever ID moves on, with only the valid bit cleared by a flush, which takes the EX branch compare off the payload's wide enable.
 
-**Design decisions (proposed, for confirmation).**
+**Design decisions (confirmed 2027-01-02).**
 
 | # | Decision | Why |
 |---|---|---|
@@ -173,7 +173,7 @@ The victim does not execute: nothing it would do happens, it never retires, and 
 
 **Timing proxy result (ECP5, `make timing` on `core_top`).** 80.2 MHz with seed 1 (79.6–80.2 MHz over three seeds), about 3900 LUT4 and 1460 flip-flops. The wrapper no longer registers the trap port, which is now internal.
 
-**Design decisions (proposed, for confirmation).**
+**Design decisions (confirmed 2027-01-02).**
 
 | # | Decision | Why |
 |---|---|---|
@@ -215,7 +215,7 @@ An `Xtrig` instruction (custom-0) goes through the pipeline exactly as an M inst
 
 **Timing proxy result (ECP5, `make timing` on `core_top`).** 81.5 MHz with seed 1 (77.1–83.9 MHz over three seeds), about 4200 LUT4 and 1510 flip-flops; the wrapper now also registers the coprocessor port (XD8). The slowest seed's critical path is the EX hold: from the instruction at the commit point, through `xu_router`'s response-valid mux, which now selects among three units, to the hold and the ID/EX enable. It passes the 75 MHz proxy target with less margin than P2.5 (79.6–80.2 MHz); the spread over seeds is mostly placement.
 
-**Design decisions (proposed, for confirmation).**
+**Design decisions (confirmed 2027-01-02).**
 
 | # | Decision | Why |
 |---|---|---|
